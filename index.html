@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Portfolio — Josh Seo</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Zilla+Slab:wght@400;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #141311;
+    --bg-raised: #1D1C19;
+    --border: #302E29;
+    --border-strong: #46433C;
+    --text-primary: #F3F0E8;
+    --text-secondary: #A8A499;
+    --text-muted: #706C62;
+    --accent: #F0741C;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text-primary);
+    font-family: 'Inter', sans-serif;
+    line-height: 1.7;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 80px 28px; }
+  .kicker {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    letter-spacing: 0.18em;
+    color: var(--accent);
+    margin-bottom: 22px;
+    text-transform: uppercase;
+  }
+  h1 {
+    font-family: 'Zilla Slab', serif;
+    font-weight: 700;
+    font-size: clamp(32px, 6vw, 48px);
+    line-height: 1.1;
+    margin-bottom: 16px;
+  }
+  .sub {
+    color: var(--text-secondary);
+    font-size: 16px;
+    max-width: 52ch;
+    margin-bottom: 48px;
+  }
+  .project-list { display: flex; flex-direction: column; gap: 14px; }
+  .project-card {
+    display: block;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    padding: 24px 26px;
+    text-decoration: none;
+    transition: border-color 0.15s ease;
+  }
+  .project-card:hover { border-color: var(--accent); text-decoration: none; }
+  .project-card .ptitle {
+    font-family: 'Zilla Slab', serif;
+    font-weight: 600;
+    font-size: 19px;
+    color: var(--text-primary);
+    margin-bottom: 8px;
+  }
+  .project-card .pdesc { color: var(--text-secondary); font-size: 14.5px; }
+  .project-card .ptag {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    text-transform: uppercase;
+    margin-bottom: 10px;
+    display: block;
+  }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kicker">Josh Seo</div>
+  <h1>Portfolio</h1>
+  <p class="sub">Marketing strategy and campaign work — spec projects built to demonstrate approach and execution.</p>
+  <div class="project-list">
+    <a class="project-card" href="black-clover-case-study.html">
+      <span class="ptag">Spec case study</span>
+      <div class="ptitle">The Wait Is Over — Black Clover Season 2 Launch Campaign</div>
+      <div class="pdesc">A launch campaign for Crunchyroll turning a 5.5-year hiatus into premiere-week momentum.</div>
+    </a>
+  </div>
+</div>
+</body>
+</html>
