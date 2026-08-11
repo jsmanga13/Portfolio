@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Local First, Global Never — Nike Hyperlocal Campaign</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo+Black&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #0A0A0A;
+    --bg-raised: #131313;
+    --border: #262626;
+    --white: #FFFFFF;
+    --text-secondary: #9A9A9A;
+    --text-muted: #5C5C5C;
+    --gold: #FFC94D;
+    font-size: 16px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body { background: var(--bg); color: var(--white); font-family: 'Inter', sans-serif; line-height: 1.7; }
+  ::selection { background: var(--gold); color: #0A0A0A; }
+  a { color: var(--gold); }
+
+  .wrap { max-width: 900px; margin: 0 auto; padding: 0 32px; }
+  .wrap-wide { max-width: 1100px; margin: 0 auto; padding: 0 32px; }
+
+  /* ---------- Hero ---------- */
+  .hero { padding: 120px 0 80px; }
+  .hero .brand-block { display: flex; align-items: center; gap: 12px; margin-bottom: 60px; }
+  .hero .mark svg { width: 28px; height: 28px; display: block; }
+  .hero .wordmark { font-family: 'Archivo Black', sans-serif; font-size: 22px; letter-spacing: 0.02em; }
+
+  h1 {
+    font-family: 'Archivo Black', sans-serif;
+    text-transform: uppercase;
+    font-size: clamp(48px, 9vw, 108px);
+    line-height: 0.98;
+    letter-spacing: -0.01em;
+  }
+  h1 .gold { color: var(--gold); }
+
+  .hero-sub { margin-top: 36px; font-size: 19px; color: var(--text-secondary); max-width: 46ch; }
+  .spec-flag { margin-top: 40px; font-size: 12.5px; font-style: italic; color: var(--text-muted); max-width: 60ch; }
+
+  /* ---------- Poster spread ---------- */
+  .poster-spread { padding: 0 0 100px; }
+  .poster-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .poster-grid img { width: 100%; display: block; border: 1px solid var(--border); }
+  .poster-caption { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: var(--text-muted); letter-spacing: 0.05em; margin-top: 10px; text-transform: uppercase; }
+
+  /* ---------- Big statement sections ---------- */
+  .statement-section { padding: 90px 0; border-top: 1px solid var(--border); }
+  .statement-eyebrow { font-family: 'JetBrains Mono', monospace; font-size: 12px; letter-spacing: 0.15em; color: var(--gold); margin-bottom: 22px; text-transform: uppercase; }
+  .statement {
+    font-family: 'Archivo Black', sans-serif;
+    text-transform: uppercase;
+    font-size: clamp(28px, 4.2vw, 46px);
+    line-height: 1.15;
+    max-width: 16ch;
+    margin-bottom: 28px;
+  }
+  .statement-body { font-size: 17px; color: var(--text-secondary); max-width: 62ch; }
+  .statement-body p { margin-bottom: 16px; }
+  .statement-body p:last-child { margin-bottom: 0; }
+
+  /* ---------- List section ---------- */
+  .list-section { padding: 70px 0; border-top: 1px solid var(--border); }
+  .list-section .statement-eyebrow { margin-bottom: 30px; }
+  ul.plain { list-style: none; max-width: 66ch; }
+  ul.plain li { position: relative; padding-left: 26px; margin-bottom: 18px; color: var(--text-secondary); font-size: 16.5px; }
+  ul.plain li::before { content: "—"; position: absolute; left: 0; color: var(--gold); }
+  ul.plain li b { color: var(--white); font-weight: 600; }
+
+  /* ---------- Documentary treatment ---------- */
+  .treatment-section { padding: 80px 0; border-top: 1px solid var(--border); }
+  .shot-list { display: flex; flex-direction: column; max-width: 70ch; }
+  .shot-row { display: grid; grid-template-columns: 90px 1fr; gap: 20px; padding: 18px 0; border-bottom: 1px solid var(--border); }
+  .shot-row:last-child { border-bottom: none; }
+  .shot-label { font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--gold); letter-spacing: 0.05em; padding-top: 2px; }
+  .shot-desc { font-size: 15.5px; color: var(--text-secondary); font-style: italic; }
+
+  /* ---------- Creative quotes ---------- */
+  .creative-section { padding: 80px 0; border-top: 1px solid var(--border); }
+  .poster-quote {
+    font-family: 'Archivo Black', sans-serif;
+    text-transform: uppercase;
+    font-size: clamp(26px, 5vw, 44px);
+    line-height: 1.1;
+    margin-bottom: 40px;
+    max-width: 14ch;
+  }
+  .poster-quote .gold { color: var(--gold); }
+  .poster-quote:last-child { margin-bottom: 0; }
+
+  /* ---------- Measurement ---------- */
+  .metric-section { padding: 80px 0; border-top: 1px solid var(--border); }
+  .metric-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1px; background: var(--border); border: 1px solid var(--border); max-width: 70ch; }
+  .metric-cell { background: var(--bg-raised); padding: 26px 24px; font-size: 15px; color: var(--text-secondary); }
+
+  /* ---------- Reflection ---------- */
+  .reflection-section { padding: 80px 0; border-top: 1px solid var(--border); }
+  .reflection-section p { color: var(--text-secondary); font-size: 17px; max-width: 66ch; margin-bottom: 18px; }
+  .reflection-section p:first-of-type::first-letter {
+    font-family: 'Archivo Black', sans-serif;
+    font-size: 52px;
+    color: var(--gold);
+    float: left;
+    line-height: 0.8;
+    margin: 4px 10px 0 0;
+  }
+
+  footer { padding: 70px 0 100px; border-top: 1px solid var(--border); }
+  footer .foot-title { font-family: 'Archivo Black', sans-serif; text-transform: uppercase; font-size: 20px; margin-bottom: 12px; }
+  footer p { color: var(--text-muted); font-size: 13px; max-width: 56ch; }
+
+  @media (max-width: 640px) {
+    .poster-grid { grid-template-columns: 1fr; }
+    .metric-grid { grid-template-columns: 1fr; }
+    .hero { padding: 80px 0 56px; }
+    .shot-row { grid-template-columns: 1fr; gap: 6px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="brand-block">
+      <div class="mark">
+        <svg viewBox="0 0 32 32" fill="none">
+          <path d="M4 17 L13 26 L28 6" stroke="#FFC94D" stroke-width="4.5" stroke-linecap="square" stroke-linejoin="miter"/>
+        </svg>
+      </div>
+      <div class="wordmark">NIKE</div>
+    </div>
+    <h1>Local first.<br><span class="gold">Global never.</span></h1>
+    <p class="hero-sub">A hyperlocal documentary campaign. One city. One team. No global rollout — on purpose.</p>
+    <p class="spec-flag">Spec project — not an official Nike campaign. The team and city referenced are a fictional composite, not a real school or real students.</p>
+  </div>
+</header>
+
+<section class="poster-spread">
+  <div class="wrap-wide">
+    <div class="poster-grid">
+      <div>
+        <img src="assets/nike-poster-1.png" alt="Nike OOH poster, bus shelter placement, reading Nobody's watching, play anyway, with a gold checkmark and laurel wreath mark reading Earned. Not given.">
+        <div class="poster-caption">OOH — Bus shelter, city-only</div>
+      </div>
+      <div>
+        <img src="assets/nike-poster-2.png" alt="Nike OOH poster, bus shelter placement, reading This town knows their names, that's enough, with matching gold checkmark and laurel mark.">
+        <div class="poster-caption">OOH — Bus shelter, city-only</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="statement-section">
+  <div class="wrap">
+    <div class="statement-eyebrow">Overview</div>
+    <div class="statement">One city.<br>One team.<br>No global rollout.</div>
+    <div class="statement-body">
+      <p>This campaign deliberately doesn't scale. It follows one composite public high school program — a mid-major team in the middle of an unremarkable, hard-fought season, not a state champion — through the back half of a single season. No signed athletes. No national media moment. Just a season worth paying attention to, told plainly.</p>
+      <p><b style="color: var(--white)">Goal:</b> build real community credibility in one place, on the theory that Nike's most memorable brand moments have always started hyperlocal — a real story a national campaign can point back to, not fabricate.</p>
+    </div>
+  </div>
+</section>
+
+<section class="list-section">
+  <div class="wrap">
+    <div class="statement-eyebrow">The challenge</div>
+    <ul class="plain">
+      <li><b>Most sports marketing defaults to global reach</b> — one story stretched across every market loses the specificity that made it worth telling.</li>
+      <li><b>Signed-athlete campaigns are trusted less</b> by younger audiences skeptical of obviously paid partnerships.</li>
+      <li><b>Polish reads as an ad.</b> The moment production values get too high, a local story stops feeling local.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="list-section" style="border-top: 1px solid var(--border);">
+  <div class="wrap">
+    <div class="statement-eyebrow">Audience insight</div>
+    <ul class="plain">
+      <li><b>Nike's most memorable campaigns lean on specific, real human stories</b> — not aspirational lifestyle imagery. The brand's strongest equity is authenticity, not polish.</li>
+      <li><b>A hyperlocal story creates trust a global campaign can't fake</b> — and gives the brand something to point back to later as real community credibility.</li>
+      <li>Local audiences can tell the difference between a brand showing up for one season and a brand parachuting in for one photo. The format has to prove the former.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="statement-section">
+  <div class="wrap">
+    <div class="statement-eyebrow">Strategy</div>
+    <div class="statement">A short film.<br>Shot plainly.<br>Sold nowhere else.</div>
+    <div class="statement-body">
+      <p>A short profile of one team's back-half-of-season run, shot in a deliberately unpolished, observational style — practice footage, bus rides, the mundane parts of a season, not just highlights. Released alongside a small local-only apparel drop in that team's colors, sold only in that city, for a limited window. The restraint is the point: the campaign doesn't scale, and the format should make that visible rather than apologize for it.</p>
+    </div>
+  </div>
+</section>
+
+<section class="treatment-section">
+  <div class="wrap">
+    <div class="statement-eyebrow">Documentary treatment</div>
+    <div class="shot-list">
+      <div class="shot-row"><div class="shot-label">OPEN</div><div class="shot-desc">Empty gym before practice. Fluorescent lights turning on one row at a time. No music.</div></div>
+      <div class="shot-row"><div class="shot-label">A</div><div class="shot-desc">Practice footage, wide shots. Coaches yelling drills, not motivational speeches. Kept plain and observational.</div></div>
+      <div class="shot-row"><div class="shot-label">B</div><div class="shot-desc">Bus ride to an away game. Quiet. A few players talking, most looking out the window.</div></div>
+      <div class="shot-row"><div class="shot-label">C</div><div class="shot-desc">Game footage — not the highlight reel. A tough loss included, not just wins.</div></div>
+      <div class="shot-row"><div class="shot-label">D</div><div class="shot-desc">Postgame locker room, win or lose. Real reactions, unscripted.</div></div>
+      <div class="shot-row"><div class="shot-label">CLOSE</div><div class="shot-desc">Same empty gym as the open, lights turning off. One line of text on screen: the team's name and season record, nothing else.</div></div>
+    </div>
+  </div>
+</section>
+
+<section class="creative-section">
+  <div class="wrap">
+    <div class="statement-eyebrow">Sample creative</div>
+    <div class="poster-quote">Nobody's watching.<br><span class="gold">Play anyway.</span></div>
+    <div class="poster-quote"><span class="gold">This town</span> knows their names. That's enough.</div>
+  </div>
+</section>
+
+<section class="metric-section">
+  <div class="wrap">
+    <div class="statement-eyebrow">Measurement</div>
+    <div class="metric-grid">
+      <div class="metric-cell">Local gear sell-through during the drop window — city-only, fully attributable</div>
+      <div class="metric-cell">Documentary view completion rate, not just impressions</div>
+      <div class="metric-cell">Local earned media pickup vs. paid media spend</div>
+      <div class="metric-cell">Whether the story gets referenced later by the community itself, unprompted</div>
+    </div>
+  </div>
+</section>
+
+<section class="reflection-section">
+  <div class="wrap">
+    <div class="statement-eyebrow">Reflection</div>
+    <p>The honest risk is that "doesn't scale" is also the thing leadership will want to change first — a genuinely hyperlocal campaign is hard to defend on reach metrics alone, and there will be real pressure to expand it into a franchise across multiple cities before the first one has had time to build trust.</p>
+    <p>The fallback, if that pressure wins, is to run it as a deliberate annual format — one new city per year — rather than diluting it into a simultaneous multi-city rollout that undercuts the whole premise.</p>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="foot-title">More on this project</div>
+    <p>Full written case study and documentary treatment available on request. Built as a self-directed exercise to demonstrate campaign strategy for culture and athletics-driven brands.</p>
+  </div>
+</footer>
+
+</body>
+</html>
