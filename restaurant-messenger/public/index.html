@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Restaurant Messenger</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #fff; --ink: #1d1c1a; --muted: #6b6862; --line: #e4e1da;
+    --accent: #7a4a2b; --accent-ink: #fff; --ok: #2f7d4f; --warn: #a86b00; --bad: #b3261e; --chip: #efebe4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161513; --card: #201f1c; --ink: #eeeae3; --muted: #a29d94; --line: #34322e;
+      --accent: #d29a6c; --accent-ink: #1a120c; --ok: #6cc28f; --warn: #e0a640; --bad: #f2867d; --chip: #2c2a26; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--card); flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0; }
+  .mode { font-size: 12px; padding: 3px 8px; border-radius: 99px; background: var(--chip); color: var(--muted); }
+  .mode.live { color: var(--ok); }
+  nav { display: flex; gap: 4px; padding: 8px 16px; overflow-x: auto; border-bottom: 1px solid var(--line); background: var(--card); }
+  nav button { background: none; border: 0; padding: 8px 12px; border-radius: 8px; color: var(--muted); cursor: pointer; font: inherit; white-space: nowrap; }
+  nav button.active { background: var(--chip); color: var(--ink); font-weight: 600; }
+  main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 60px; }
+  section { display: none; } section.active { display: block; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .card h2 { font-size: 16px; margin: 0 0 4px; } .card p.sub { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+  .stat b { display: block; font-size: 26px; } .stat span { color: var(--muted); font-size: 13px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
+  input, select, textarea { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); }
+  textarea { min-height: 84px; resize: vertical; }
+  input[type=checkbox] { width: auto; margin-right: 6px; }
+  .check { display: flex; align-items: flex-start; gap: 4px; font-weight: 400; font-size: 14px; }
+  .row { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+  .btn { display: inline-block; font: inherit; font-weight: 600; padding: 9px 16px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink); cursor: pointer; }
+  .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  .btn.danger { color: var(--bad); }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
+  tr.click { cursor: pointer; } tr.click:hover td { background: var(--chip); }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px; background: var(--chip); }
+  .pill.ok { color: var(--ok); } .pill.bad { color: var(--bad); } .pill.warn { color: var(--warn); }
+  .note { font-size: 13px; color: var(--muted); }
+  .msg { margin-top: 10px; font-size: 14px; } .msg.err { color: var(--bad); } .msg.good { color: var(--ok); }
+  .rule { border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+  .rule-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .rule-head input[type=text] { flex: 1; min-width: 160px; font-weight: 600; }
+  .smscount { font-size: 12px; color: var(--muted); text-align: right; }
+  dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: var(--ink); width: min(720px, 94vw); max-height: 86vh; padding: 20px; }
+  dialog::backdrop { background: rgba(0,0,0,.4); }
+  .weather { display: flex; gap: 14px; align-items: center; }
+  .weather .icon { font-size: 34px; }
+  .warnbox { border-left: 3px solid var(--warn); padding: 8px 12px; background: var(--chip); border-radius: 6px; font-size: 14px; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Restaurant Messenger</h1>
+  <span class="mode" id="smsMode">Texts: …</span>
+  <span class="mode" id="emailMode">Email: …</span>
+</header>
+<nav id="tabs">
+  <button data-tab="overview" class="active">Overview</button>
+  <button data-tab="customers">Customers</button>
+  <button data-tab="import">Import</button>
+  <button data-tab="broadcast">Send a blast</button>
+  <button data-tab="rules">Weather reminders</button>
+  <button data-tab="history">History</button>
+  <button data-tab="settings">Settings</button>
+</nav>
+<main>
+
+<!-- OVERVIEW -->
+<section id="overview" class="active">
+  <div id="dryRunWarn"></div>
+  <div class="grid" id="stats"></div>
+  <div class="card" style="margin-top:16px">
+    <h2>Today's weather</h2>
+    <div id="todayWeather" class="note">Loading…</div>
+  </div>
+  <div class="card">
+    <h2>Orders by weather</h2>
+    <p class="sub">How many of your recorded orders happened on each kind of day.</p>
+    <div id="weatherBreakdown"></div>
+  </div>
+</section>
+
+<!-- CUSTOMERS -->
+<section id="customers">
+  <div class="card">
+    <div class="actions" style="margin-top:0">
+      <input id="custSearch" placeholder="Search name, phone or email" style="flex:1;min-width:200px">
+      <button class="btn" id="addCustBtn">Add customer</button>
+    </div>
+    <div class="table-wrap"><table id="custTable"></table></div>
+    <div class="actions"><button class="btn" id="custPrev">Previous</button><button class="btn" id="custNext">Next</button></div>
+  </div>
+</section>
+
+<!-- IMPORT -->
+<section id="import">
+  <div class="card">
+    <h2>1. Import customers</h2>
+    <p class="sub">A CSV with columns like Name / First name, Last name, Phone, Email, and optionally SMS opt-in and Email opt-in.</p>
+    <input type="file" id="custFile" accept=".csv,text/csv">
+    <div id="custMap"></div>
+    <label class="check"><input type="checkbox" id="defSms"> Every customer in this file agreed in writing to receive marketing <b>texts</b> (used when the file has no opt-in column)</label>
+    <label class="check"><input type="checkbox" id="defEmail"> Every customer in this file agreed to receive marketing <b>emails</b> (used when the file has no opt-in column)</label>
+    <div class="actions"><button class="btn primary" id="custImportBtn" disabled>Import customers</button></div>
+    <div class="msg" id="custImportMsg"></div>
+  </div>
+  <div class="card">
+    <h2>2. Import order history</h2>
+    <p class="sub">A sales or item report from your POS. Needs a date/time, the customer's phone or email, and the item name. One row per item is fine; rows with the same order ID are grouped. Weather for each day is looked up automatically.</p>
+    <input type="file" id="orderFile" accept=".csv,text/csv">
+    <div id="orderMap"></div>
+    <div class="actions"><button class="btn primary" id="orderImportBtn" disabled>Import orders</button></div>
+    <div class="msg" id="orderImportMsg"></div>
+  </div>
+  <div class="card">
+    <h2>Live orders (webhook)</h2>
+    <p class="sub">To record new orders automatically, have your POS (or Zapier) send each order to this address:</p>
+    <pre id="webhookInfo" style="white-space:pre-wrap;font-size:13px;background:var(--chip);padding:12px;border-radius:8px"></pre>
+  </div>
+</section>
+
+<!-- BROADCAST -->
+<section id="broadcast">
+  <div class="card">
+    <h2>Send a blast</h2>
+    <p class="sub">Only customers who opted in are messaged. Use {first_name} and {restaurant} to personalize.</p>
+    <label>Campaign name</label><input id="bName" placeholder="e.g. Holiday menu launch">
+    <label>Send by</label>
+    <select id="bChannel"><option value="sms">Text message</option><option value="email">Email</option><option value="both">Text + email</option></select>
+    <div class="row">
+      <div><label>Only people who visited in the last … days</label><input id="bVisited" type="number" min="0" placeholder="any"></div>
+      <div><label>Only people who haven't visited in … days</label><input id="bNotVisited" type="number" min="0" placeholder="any"></div>
+      <div><label>Only people who have ordered</label><input id="bItem" placeholder="any item, e.g. latte"></div>
+    </div>
+    <div id="bSmsBox"><label>Text message</label><textarea id="bSms" maxlength="1000">Hi {first_name}! </textarea><div class="smscount" id="bSmsCount"></div></div>
+    <div id="bEmailBox" style="display:none">
+      <label>Email subject</label><input id="bSubject">
+      <label>Email body</label><textarea id="bEmail" style="min-height:140px">Hi {first_name},
+
+</textarea>
+    </div>
+    <div class="actions">
+      <button class="btn primary" id="bSend">Send</button>
+      <span class="note" id="bAudience"></span>
+    </div>
+    <div class="msg" id="bMsg"></div>
+  </div>
+</section>
+
+<!-- RULES -->
+<section id="rules">
+  <div class="card">
+    <h2>Weather reminders</h2>
+    <p class="sub">Every morning at your send time, the app checks the forecast. If it matches a reminder below, it messages each customer who ordered something on that kind of day before, naming their usual item with {item}. Example: ordered a cappuccino on a rainy day → on the next rainy day gets "your usual cappuccino".</p>
+    <div id="autoStatus" class="warnbox"></div>
+    <div id="ruleList"></div>
+    <div class="actions"><button class="btn" id="addRule">Add reminder</button></div>
+  </div>
+  <div class="card">
+    <h2>Test run</h2>
+    <p class="sub">Pretend today's weather is: <select id="simCond" style="width:auto;display:inline-block"></select> and run the reminders now. In dry-run mode nothing is really sent - check History to see the messages.</p>
+    <div class="actions" style="margin-top:0"><button class="btn" id="simRun">Run now</button></div>
+    <div class="msg" id="simMsg"></div>
+  </div>
+</section>
+
+<!-- HISTORY -->
+<section id="history">
+  <div class="card"><h2>Campaigns</h2><div class="table-wrap"><table id="campTable"></table></div></div>
+  <div class="card"><h2>Recent messages</h2><div class="table-wrap"><table id="msgTable"></table></div></div>
+</section>
+
+<!-- SETTINGS -->
+<section id="settings">
+  <div class="card">
+    <h2>Restaurant</h2>
+    <div class="row">
+      <div><label>Name (used as {restaurant})</label><input id="s_restaurant_name"></div>
+      <div><label>Mailing address (required in marketing emails)</label><input id="s_business_address"></div>
+    </div>
+    <h2 style="margin-top:20px">Location for weather</h2>
+    <div class="row">
+      <div><label>Latitude</label><input id="s_latitude"></div>
+      <div><label>Longitude</label><input id="s_longitude"></div>
+      <div><label>Units</label><select id="s_temperature_unit"><option value="fahrenheit">°F</option><option value="celsius">°C</option></select></div>
+    </div>
+    <p class="note">Find these by right-clicking your restaurant in Google Maps.</p>
+    <div class="row">
+      <div><label>"Hot day" is at or above</label><input id="s_hot_threshold" type="number"></div>
+      <div><label>"Cold day" is at or below</label><input id="s_cold_threshold" type="number"></div>
+    </div>
+    <h2 style="margin-top:20px">Automation</h2>
+    <label class="check"><input type="checkbox" id="s_automations_enabled"> Send weather reminders automatically every day</label>
+    <div class="row">
+      <div><label>Send time (before 8 PM)</label><input id="s_send_time" type="time"></div>
+      <div><label>Max one reminder per customer every … days</label><input id="s_cooldown_days" type="number" min="0"></div>
+    </div>
+    <div class="actions"><button class="btn primary" id="saveSettings">Save</button><button class="btn" id="backfill">Look up missing weather</button></div>
+    <div class="msg" id="settingsMsg"></div>
+  </div>
+</section>
+</main>
+
+<dialog id="custDialog"></dialog>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ICON = { rainy: '🌧️', snowy: '❄️', hot: '☀️', cold: '🥶', nice: '🌤️' };
+const CONDS = ['rainy', 'snowy', 'hot', 'cold', 'nice'];
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    body: opts.body && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+function setMsg(el, text, kind) { el.textContent = text; el.className = 'msg ' + (kind || ''); }
+
+// ---------- Tabs ----------
+const loaders = {};
+$('#tabs').addEventListener('click', (e) => {
+  const t = e.target.closest('button'); if (!t) return;
+  document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b === t));
+  document.querySelectorAll('main section').forEach((s) => s.classList.toggle('active', s.id === t.dataset.tab));
+  loaders[t.dataset.tab]?.();
+});
+
+// ---------- Overview ----------
+let settings = {};
+loaders.overview = async () => {
+  const s = await api('/api/stats');
+  settings = s.settings;
+  $('#title').textContent = `${settings.restaurant_name} · Messenger`;
+  $('#smsMode').textContent = s.sms_live ? 'Texts: LIVE' : 'Texts: dry run';
+  $('#smsMode').className = 'mode' + (s.sms_live ? ' live' : '');
+  $('#emailMode').textContent = s.email_live ? 'Email: LIVE' : 'Email: dry run';
+  $('#emailMode').className = 'mode' + (s.email_live ? ' live' : '');
+  $('#dryRunWarn').innerHTML = (!s.sms_live || !s.email_live)
+    ? `<div class="warnbox">Dry-run mode: messages are logged in History but not actually sent. Add Twilio / SendGrid keys to <code>.env</code> to go live.</div>` : '';
+  const stat = (n, label) => `<div class="stat"><b>${Number(n).toLocaleString()}</b><span>${label}</span></div>`;
+  $('#stats').innerHTML = stat(s.customers, 'customers') + stat(s.sms_opted_in, 'can be texted') +
+    stat(s.email_opted_in, 'can be emailed') + stat(s.orders, 'orders recorded') + stat(s.messages_30d, 'messages, last 30 days');
+  const total = s.weather_breakdown.reduce((a, r) => a + r.n, 0) || 1;
+  $('#weatherBreakdown').innerHTML = s.weather_breakdown.length ? s.weather_breakdown.map((r) =>
+    `<div style="display:flex;align-items:center;gap:10px;margin:6px 0"><span style="width:90px">${ICON[r.condition]} ${r.condition}</span>
+     <div style="flex:1;background:var(--chip);border-radius:4px;height:10px"><div style="width:${(r.n / total * 100).toFixed(1)}%;background:var(--accent);height:10px;border-radius:4px"></div></div>
+     <span class="note" style="width:60px;text-align:right">${r.n}</span></div>`).join('') +
+    (s.orders_missing_weather ? `<p class="note">${s.orders_missing_weather} orders don't have weather yet - use Settings → Look up missing weather.</p>` : '')
+    : '<p class="note">No orders yet. Import your order history to start finding habits.</p>';
+  api('/api/weather/today').then((w) => {
+    $('#todayWeather').innerHTML = `<div class="weather"><span class="icon">${ICON[w.condition]}</span><div><b style="text-transform:capitalize">${w.condition}</b><br>
+      <span class="note">High ${Math.round(w.temp_max)}°, ${w.precip} mm precipitation</span></div></div>`;
+  }).catch((e) => { $('#todayWeather').textContent = 'Could not load forecast: ' + e.message; });
+};
+
+// ---------- Customers ----------
+let custPage = 0, searchTimer;
+loaders.customers = async () => {
+  const rows = await api(`/api/customers?q=${encodeURIComponent($('#custSearch').value)}&page=${custPage}`);
+  const yes = (v) => v ? '<span class="pill ok">yes</span>' : '<span class="pill">no</span>';
+  $('#custTable').innerHTML = `<tr><th>Name</th><th>Phone</th><th>Email</th><th>Texts</th><th>Emails</th><th>Visits</th><th>Last visit</th></tr>` +
+    rows.map((c) => `<tr class="click" data-id="${c.id}"><td>${esc(c.first_name)} ${esc(c.last_name)}</td><td>${esc(c.phone)}</td><td>${esc(c.email)}</td>
+      <td>${yes(c.sms_opt_in)}</td><td>${yes(c.email_opt_in)}</td><td>${c.visits}</td><td>${esc(c.last_visit) || '-'}</td></tr>`).join('') +
+    (rows.length ? '' : '<tr><td colspan="7" class="note">No customers found.</td></tr>');
+  $('#custPrev').disabled = custPage === 0; $('#custNext').disabled = rows.length < 50;
+};
+$('#custSearch').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { custPage = 0; loaders.customers(); }, 250); });
+$('#custPrev').onclick = () => { custPage--; loaders.customers(); };
+$('#custNext').onclick = () => { custPage++; loaders.customers(); };
+$('#custTable').addEventListener('click', (e) => { const tr = e.target.closest('tr[data-id]'); if (tr) openCustomer(tr.dataset.id); });
+
+async function openCustomer(id) {
+  const d = await api('/api/customers/' + id);
+  const c = d.customer;
+  const dlg = $('#custDialog');
+  dlg.innerHTML = `<h2 style="margin-top:0">${esc(c.first_name)} ${esc(c.last_name)}</h2>
+    <p class="note">${esc(c.phone || 'no phone')} · ${esc(c.email || 'no email')}</p>
+    <label class="check"><input type="checkbox" id="cSms" ${c.sms_opt_in ? 'checked' : ''}> Agreed to marketing texts ${c.sms_opt_out_at ? `<span class="pill bad">opted out ${esc(c.sms_opt_out_at)}</span>` : ''}</label>
+    <label class="check"><input type="checkbox" id="cEmail" ${c.email_opt_in ? 'checked' : ''}> Agreed to marketing emails ${c.email_opt_out_at ? `<span class="pill bad">unsubscribed ${esc(c.email_opt_out_at)}</span>` : ''}</label>
+    <h3>Habits</h3>
+    ${d.habits.length ? '<table><tr><th>Weather</th><th>Item</th><th>Times</th></tr>' + d.habits.map((h) => `<tr><td>${ICON[h.condition]} ${h.condition}</td><td>${esc(h.item)}</td><td>${h.times}</td></tr>`).join('') + '</table>' : '<p class="note">No orders with weather yet.</p>'}
+    <h3>Recent orders</h3>
+    ${d.orders.length ? '<table><tr><th>Date</th><th>Weather</th><th>Items</th></tr>' + d.orders.map((o) => `<tr><td>${esc(o.date)}</td><td>${o.condition ? ICON[o.condition] + ' ' + o.condition : '-'}</td><td>${esc(o.items)}</td></tr>`).join('') + '</table>' : '<p class="note">None.</p>'}
+    <h3>Messages</h3>
+    ${d.messages.length ? '<table><tr><th>When</th><th>Via</th><th>Message</th><th>Status</th></tr>' + d.messages.map((m) => `<tr><td>${esc(m.created_at)}</td><td>${m.channel}</td><td>${esc(m.body).slice(0, 160)}</td><td>${m.status}</td></tr>`).join('') + '</table>' : '<p class="note">None.</p>'}
+    <div class="actions"><button class="btn primary" id="cSave">Save</button><button class="btn" id="cClose">Close</button><button class="btn danger" id="cDel">Delete customer</button></div>`;
+  dlg.showModal();
+  $('#cClose').onclick = () => dlg.close();
+  $('#cSave').onclick = async () => {
+    if ($('#cSms').checked && !c.sms_opt_in && !confirm('Only check this if the customer gave you written permission to text them. Continue?')) return;
+    await api('/api/customers/' + id, { method: 'PATCH', body: { sms_opt_in: $('#cSms').checked, email_opt_in: $('#cEmail').checked } });
+    dlg.close(); loaders.customers();
+  };
+  $('#cDel').onclick = async () => {
+    if (!confirm('Delete this customer and their order history?')) return;
+    await api('/api/customers/' + id, { method: 'DELETE' }); dlg.close(); loaders.customers();
+  };
+}
+$('#addCustBtn').onclick = () => {
+  const dlg = $('#custDialog');
+  dlg.innerHTML = `<h2 style="margin-top:0">Add customer</h2>
+    <div class="row"><div><label>First name</label><input id="nFirst"></div><div><label>Last name</label><input id="nLast"></div></div>
+    <div class="row"><div><label>Phone</label><input id="nPhone"></div><div><label>Email</label><input id="nEmail"></div></div>
+    <label class="check"><input type="checkbox" id="nSms"> Agreed in writing to marketing texts</label>
+    <label class="check"><input type="checkbox" id="nEm"> Agreed to marketing emails</label>
+    <div class="actions"><button class="btn primary" id="nSave">Add</button><button class="btn" id="nClose">Cancel</button></div><div class="msg" id="nMsg"></div>`;
+  dlg.showModal();
+  $('#nClose').onclick = () => dlg.close();
+  $('#nSave').onclick = async () => {
+    try {
+      await api('/api/customers', { method: 'POST', body: { first_name: $('#nFirst').value, last_name: $('#nLast').value, phone: $('#nPhone').value,
+        email: $('#nEmail').value, sms_opt_in: $('#nSms').checked, email_opt_in: $('#nEm').checked } });
+      dlg.close(); loaders.customers();
+    } catch (e) { setMsg($('#nMsg'), e.message, 'err'); }
+  };
+};
+
+// ---------- CSV import ----------
+function parseCsv(text) {
+  const rows = []; let row = [], field = '', q = false;
+  text = text.replace(/^﻿/, '');
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
+      else if (ch === '"') q = false;
+      else field += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ',') { row.push(field); field = ''; }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(field); field = '';
+      if (row.some((f) => f.trim() !== '')) rows.push(row);
+      row = [];
+    } else field += ch;
+  }
+  row.push(field); if (row.some((f) => f.trim() !== '')) rows.push(row);
+  return rows;
+}
+const norm = (h) => h.toLowerCase().replace(/[^a-z0-9#]+/g, ' ').trim();
+function detect(headers, aliases) {
+  const map = {};
+  for (const [field, names] of Object.entries(aliases)) {
+    const idx = headers.findIndex((h) => names.includes(norm(h)));
+    map[field] = idx;
+  }
+  return map;
+}
+function mappingUi(container, headers, aliases, labels, map) {
+  container.innerHTML = '<div class="row" style="margin-top:12px">' + Object.keys(aliases).map((f) =>
+    `<div><label>${labels[f]}</label><select data-field="${f}"><option value="-1">(none)</option>${headers.map((h, i) =>
+      `<option value="${i}" ${map[f] === i ? 'selected' : ''}>${esc(h)}</option>`).join('')}</select></div>`).join('') + '</div>';
+  container.querySelectorAll('select').forEach((s) => s.onchange = () => { map[s.dataset.field] = Number(s.value); });
+}
+async function readFile(input) { return input.files[0] ? input.files[0].text() : ''; }
+
+const CUST_ALIASES = {
+  name: ['name', 'full name', 'customer name', 'customer'],
+  first_name: ['first name', 'first', 'firstname', 'given name'],
+  last_name: ['last name', 'last', 'lastname', 'surname'],
+  phone: ['phone', 'phone number', 'mobile', 'cell', 'cell phone', 'telephone', 'customer phone', 'mobile number'],
+  email: ['email', 'e mail', 'email address', 'customer email'],
+  sms_opt_in: ['sms opt in', 'text opt in', 'sms consent', 'accepts sms', 'marketing sms', 'sms marketing', 'sms'],
+  email_opt_in: ['email opt in', 'email consent', 'accepts email', 'marketing email', 'email marketing', 'accepts marketing'],
+};
+const CUST_LABELS = { name: 'Full name', first_name: 'First name', last_name: 'Last name', phone: 'Phone', email: 'Email', sms_opt_in: 'SMS opt-in', email_opt_in: 'Email opt-in' };
+let custCsv = null, custMapState = {};
+$('#custFile').onchange = async () => {
+  custCsv = parseCsv(await readFile($('#custFile')));
+  if (custCsv.length < 2) { setMsg($('#custImportMsg'), 'That file looks empty.', 'err'); return; }
+  custMapState = detect(custCsv[0], CUST_ALIASES);
+  mappingUi($('#custMap'), custCsv[0], CUST_ALIASES, CUST_LABELS, custMapState);
+  $('#custImportBtn').disabled = false;
+  setMsg($('#custImportMsg'), `${custCsv.length - 1} rows found. Check the columns above, then import.`);
+};
+$('#custImportBtn').onclick = async () => {
+  const m = custMapState, get = (r, f) => (m[f] >= 0 ? r[m[f]] : undefined);
+  const rows = custCsv.slice(1).map((r) => ({ name: get(r, 'name'), first_name: get(r, 'first_name'), last_name: get(r, 'last_name'),
+    phone: get(r, 'phone'), email: get(r, 'email'), sms_opt_in: get(r, 'sms_opt_in'), email_opt_in: get(r, 'email_opt_in') }));
+  const defaults = { sms_opt_in: $('#defSms').checked, email_opt_in: $('#defEmail').checked };
+  $('#custImportBtn').disabled = true;
+  const tot = { created: 0, updated: 0, skipped: 0 };
+  try {
+    for (let i = 0; i < rows.length; i += 1000) {
+      const r = await api('/api/import/customers', { method: 'POST', body: { rows: rows.slice(i, i + 1000), defaults } });
+      for (const k in tot) tot[k] += r[k];
+      setMsg($('#custImportMsg'), `Importing… ${Math.min(i + 1000, rows.length)} / ${rows.length}`);
+    }
+    setMsg($('#custImportMsg'), `Done: ${tot.created} new, ${tot.updated} updated, ${tot.skipped} skipped (no valid phone or email).`, 'good');
+  } catch (e) { setMsg($('#custImportMsg'), e.message, 'err'); }
+  $('#custImportBtn').disabled = false;
+};
+
+const ORDER_ALIASES = {
+  external_id: ['order id', 'order', 'order #', 'order number', 'order no', 'ticket', 'ticket #', 'ticket id', 'check #', 'check number', 'transaction id', 'receipt', 'receipt #', 'invoice', 'invoice #'],
+  datetime: ['date time', 'datetime', 'ordered at', 'created at', 'created', 'timestamp', 'order date', 'transaction date', 'date'],
+  time: ['time', 'order time', 'transaction time'],
+  phone: ['phone', 'phone number', 'customer phone', 'mobile', 'cell'],
+  email: ['email', 'customer email', 'email address'],
+  name: ['name', 'customer', 'customer name'],
+  item: ['item', 'item name', 'product', 'product name', 'menu item', 'description', 'items'],
+};
+const ORDER_LABELS = { external_id: 'Order ID', datetime: 'Date (or date & time)', time: 'Time (if separate)', phone: 'Customer phone', email: 'Customer email', name: 'Customer name', item: 'Item' };
+let orderCsv = null, orderMapState = {};
+$('#orderFile').onchange = async () => {
+  orderCsv = parseCsv(await readFile($('#orderFile')));
+  if (orderCsv.length < 2) { setMsg($('#orderImportMsg'), 'That file looks empty.', 'err'); return; }
+  orderMapState = detect(orderCsv[0], ORDER_ALIASES);
+  mappingUi($('#orderMap'), orderCsv[0], ORDER_ALIASES, ORDER_LABELS, orderMapState);
+  $('#orderImportBtn').disabled = false;
+  setMsg($('#orderImportMsg'), `${orderCsv.length - 1} rows found. Check the columns above, then import.`);
+};
+$('#orderImportBtn').onclick = async () => {
+  const m = orderMapState, get = (r, f) => (m[f] >= 0 ? (r[m[f]] ?? '').trim() : '');
+  if (m.datetime < 0 || m.item < 0 || (m.phone < 0 && m.email < 0)) {
+    setMsg($('#orderImportMsg'), 'Pick at least the Date, Item, and Phone or Email columns.', 'err'); return;
+  }
+  const groups = new Map();
+  for (const r of orderCsv.slice(1)) {
+    const when = [get(r, 'datetime'), get(r, 'time')].filter(Boolean).join(' ');
+    const key = get(r, 'external_id') || `${when}|${get(r, 'phone')}|${get(r, 'email')}`;
+    if (!groups.has(key)) groups.set(key, { external_id: get(r, 'external_id') || null, ordered_at: when, phone: get(r, 'phone'),
+      email: get(r, 'email'), name: get(r, 'name'), items: [] });
+    get(r, 'item').split(/[;|]/).map((s) => s.trim()).filter(Boolean).forEach((it) => groups.get(key).items.push(it));
+  }
+  const orders = [...groups.values()];
+  $('#orderImportBtn').disabled = true;
+  const tot = { imported: 0, duplicates: 0, skipped: 0 }; let weatherErr = '';
+  try {
+    for (let i = 0; i < orders.length; i += 2000) {
+      setMsg($('#orderImportMsg'), `Importing and looking up weather… ${i} / ${orders.length}`);
+      const r = await api('/api/import/orders', { method: 'POST', body: { orders: orders.slice(i, i + 2000) } });
+      for (const k in tot) tot[k] += r[k];
+      if (r.weather_error) weatherErr = r.weather_error;
+    }
+    setMsg($('#orderImportMsg'), `Done: ${tot.imported} orders imported, ${tot.duplicates} already existed, ${tot.skipped} skipped (missing date, item or customer).` +
+      (weatherErr ? ` Weather lookup failed (${weatherErr}) - retry from Settings.` : ''), weatherErr ? 'err' : 'good');
+  } catch (e) { setMsg($('#orderImportMsg'), e.message, 'err'); }
+  $('#orderImportBtn').disabled = false;
+};
+loaders.import = () => {
+  $('#webhookInfo').textContent = `POST ${location.origin}/api/webhooks/order
+Header: X-Webhook-Secret: <your WEBHOOK_SECRET from .env>
+Body (JSON):
+{
+  "order_id": "12345",
+  "ordered_at": "2026-11-30T08:15:00-05:00",
+  "customer": { "first_name": "Ana", "phone": "555-123-4567", "email": "ana@example.com" },
+  "items": ["Cappuccino", "Almond croissant"]
+}`;
+};
+
+// ---------- Broadcast ----------
+function smsCount(text) {
+  const full = /\bstop\b/i.test(text) ? text : text.trim() + ' Reply STOP to opt out.';
+  const gsm = /^[\x20-\x7E\n\r£¥èéùìòÇØøÅå€]*$/.test(full);
+  const per = gsm ? (full.length > 160 ? 153 : 160) : (full.length > 70 ? 67 : 70);
+  return `${full.length} characters incl. opt-out line · ${Math.ceil(full.length / per)} SMS segment(s) each${gsm ? '' : ' (emoji/special characters make segments shorter)'}`;
+}
+$('#bSms').oninput = () => { $('#bSmsCount').textContent = smsCount($('#bSms').value); };
+function bBody() {
+  return { name: $('#bName').value, channel: $('#bChannel').value, sms_template: $('#bSms').value, email_subject: $('#bSubject').value,
+    email_template: $('#bEmail').value, filter: { visited_within_days: $('#bVisited').value, not_visited_days: $('#bNotVisited').value, item: $('#bItem').value } };
+}
+let audTimer;
+async function refreshAudience() {
+  const b = bBody();
+  $('#bSmsBox').style.display = b.channel === 'email' ? 'none' : '';
+  $('#bEmailBox').style.display = b.channel === 'sms' ? 'none' : '';
+  try { const r = await api('/api/audience', { method: 'POST', body: b }); $('#bAudience').textContent = `${r.count.toLocaleString()} customers will receive this`; }
+  catch (e) { $('#bAudience').textContent = e.message; }
+}
+['#bChannel', '#bVisited', '#bNotVisited', '#bItem'].forEach((s) => $(s).addEventListener('input', () => { clearTimeout(audTimer); audTimer = setTimeout(refreshAudience, 250); }));
+loaders.broadcast = () => { refreshAudience(); $('#bSmsCount').textContent = smsCount($('#bSms').value); };
+$('#bSend').onclick = async () => {
+  const b = bBody();
+  if (!confirm(`${$('#bAudience').textContent}. Send now?`)) return;
+  $('#bSend').disabled = true;
+  try { const r = await api('/api/broadcast', { method: 'POST', body: b }); setMsg($('#bMsg'), `Sending to ${r.recipients} customers. Track progress in History.`, 'good'); }
+  catch (e) { setMsg($('#bMsg'), e.message, 'err'); }
+  $('#bSend').disabled = false;
+};
+
+// ---------- Rules ----------
+loaders.rules = async () => {
+  const [rules, s] = await Promise.all([api('/api/rules'), api('/api/settings')]);
+  $('#autoStatus').innerHTML = s.automations_enabled === '1'
+    ? `Automatic sending is <b>on</b> - reminders go out daily at ${esc(s.send_time)}.`
+    : `Automatic sending is <b>off</b>. Turn it on in Settings when you're ready.`;
+  $('#simCond').innerHTML = CONDS.map((c) => `<option value="${c}">${ICON[c]} ${c}</option>`).join('');
+  $('#ruleList').innerHTML = rules.map((r) => `<div class="rule" data-id="${r.id}">
+    <div class="rule-head">
+      <label class="check" style="margin:0"><input type="checkbox" data-k="enabled" ${r.enabled ? 'checked' : ''}> On</label>
+      <input type="text" data-k="name" value="${esc(r.name)}">
+      <select data-k="condition" style="width:auto">${CONDS.map((c) => `<option value="${c}" ${c === r.condition ? 'selected' : ''}>${ICON[c]} ${c}</option>`).join('')}</select>
+      <select data-k="channel" style="width:auto">${[['sms', 'Text'], ['email', 'Email'], ['both', 'Text + email']].map(([v, l]) => `<option value="${v}" ${v === r.channel ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    </div>
+    <div class="row">
+      <div><label>Only if they ordered it at least … times in that weather</label><input type="number" min="1" data-k="min_matches" value="${r.min_matches}"></div>
+    </div>
+    <label>Text message ({first_name}, {item}, {restaurant})</label><textarea data-k="sms_template">${esc(r.sms_template)}</textarea>
+    <label>Email subject</label><input data-k="email_subject" value="${esc(r.email_subject)}">
+    <label>Email body</label><textarea data-k="email_template">${esc(r.email_template)}</textarea>
+    <div class="actions"><button class="btn primary" data-act="save">Save</button><button class="btn" data-act="preview">Who would get this?</button><button class="btn danger" data-act="delete">Delete</button><span class="note" data-out></span></div>
+  </div>`).join('');
+};
+$('#ruleList').addEventListener('click', async (e) => {
+  const act = e.target.dataset.act; if (!act) return;
+  const box = e.target.closest('.rule'), id = box.dataset.id, out = box.querySelector('[data-out]');
+  const val = (k) => { const el = box.querySelector(`[data-k="${k}"]`); return el.type === 'checkbox' ? el.checked : el.value; };
+  try {
+    if (act === 'save') {
+      await api('/api/rules/' + id, { method: 'PUT', body: Object.fromEntries(['enabled', 'name', 'condition', 'channel', 'min_matches', 'sms_template', 'email_subject', 'email_template'].map((k) => [k, val(k)])) });
+      out.textContent = 'Saved.';
+    } else if (act === 'preview') {
+      const p = await api(`/api/rules/${id}/preview`);
+      out.innerHTML = `${p.count} customers match` + (p.sample.length ? ': ' + p.sample.slice(0, 8).map((m) => `${esc(m.first_name || '?')} (${esc(m.item)} ×${m.times})`).join(', ') + (p.count > 8 ? '…' : '') : '') + '. (Save first if you changed anything.)';
+    } else if (act === 'delete' && confirm('Delete this reminder?')) {
+      await api('/api/rules/' + id, { method: 'DELETE' }); loaders.rules();
+    }
+  } catch (err) { out.textContent = err.message; }
+});
+$('#addRule').onclick = async () => { await api('/api/rules', { method: 'POST' }); loaders.rules(); };
+$('#simRun').onclick = async () => {
+  if (!confirm('Run the enabled reminders now as if today were ' + $('#simCond').value + '? If Twilio/SendGrid are connected, real messages will be sent.')) return;
+  try {
+    const r = await api('/api/automations/run', { method: 'POST', body: { condition: $('#simCond').value } });
+    setMsg($('#simMsg'), r.campaigns.length ? r.campaigns.map((c) => `${c.rule}: ${c.recipients} customers`).join(' · ') + ' - see History.' : 'No enabled reminder matched anyone for that weather.', 'good');
+  } catch (e) { setMsg($('#simMsg'), e.message, 'err'); }
+};
+
+// ---------- History ----------
+loaders.history = async () => {
+  const [camps, msgs] = await Promise.all([api('/api/campaigns'), api('/api/messages')]);
+  $('#campTable').innerHTML = '<tr><th>When</th><th>Campaign</th><th>Type</th><th>Via</th><th>Sent</th><th>Failed</th><th>Skipped</th><th>Status</th></tr>' +
+    camps.map((c) => `<tr><td>${esc(c.created_at)}</td><td>${esc(c.name)}</td><td>${c.kind}</td><td>${c.channel}</td><td>${c.sent}/${c.total}</td><td>${c.failed}</td><td>${c.skipped}</td><td>${c.status}</td></tr>`).join('') +
+    (camps.length ? '' : '<tr><td colspan="8" class="note">Nothing sent yet.</td></tr>');
+  const pill = (s) => `<span class="pill ${s === 'sent' ? 'ok' : s === 'failed' ? 'bad' : 'warn'}">${s === 'dry_run' ? 'dry run' : s}</span>`;
+  $('#msgTable').innerHTML = '<tr><th>When</th><th>To</th><th>Via</th><th>Message</th><th>Status</th></tr>' +
+    msgs.map((m) => `<tr><td>${esc(m.created_at)}</td><td>${esc(m.first_name)} ${esc(m.last_name)}<br><span class="note">${esc(m.to_addr)}</span></td><td>${m.channel}</td>
+      <td>${esc(m.body).slice(0, 220)}${m.error ? `<br><span class="msg err">${esc(m.error)}</span>` : ''}</td><td>${pill(m.status)}</td></tr>`).join('');
+};
+
+// ---------- Settings ----------
+const SETTING_KEYS = ['restaurant_name', 'business_address', 'latitude', 'longitude', 'temperature_unit', 'hot_threshold', 'cold_threshold', 'send_time', 'cooldown_days', 'automations_enabled'];
+loaders.settings = async () => {
+  const s = await api('/api/settings');
+  for (const k of SETTING_KEYS) { const el = $('#s_' + k); if (el.type === 'checkbox') el.checked = s[k] === '1'; else el.value = s[k]; }
+};
+$('#saveSettings').onclick = async () => {
+  const body = {};
+  for (const k of SETTING_KEYS) { const el = $('#s_' + k); body[k] = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value; }
+  if (body.send_time >= '20:00') { setMsg($('#settingsMsg'), 'Pick a send time before 8 PM.', 'err'); return; }
+  try { await api('/api/settings', { method: 'PUT', body }); setMsg($('#settingsMsg'), 'Saved. If you changed the location, click "Look up missing weather".', 'good'); loaders.overview(); }
+  catch (e) { setMsg($('#settingsMsg'), e.message, 'err'); }
+};
+$('#backfill').onclick = async () => {
+  setMsg($('#settingsMsg'), 'Looking up weather…');
+  try { const r = await api('/api/weather/backfill', { method: 'POST' }); setMsg($('#settingsMsg'), `Added weather for ${r.added} days.`, 'good'); }
+  catch (e) { setMsg($('#settingsMsg'), e.message, 'err'); }
+};
+
+loaders.overview();
+</script>
+</body>
+</html>
