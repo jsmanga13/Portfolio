@@ -1,12 +1,14 @@
 import express from 'express';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { openDb, getSettings, setSetting, DEFAULT_SETTINGS } from './db.js';
-import { importCustomers, importOrders, optIn, optOut, normalizePhone, upsertCustomer } from './customers.js';
-import { ensureWeather, getTodayForecast, reclassifyAll, CONDITIONS, localDate } from './weather.js';
+import { importCustomers, importOrders, optIn, optOut, upsertCustomer } from './customers.js';
+import { ensureWeather, getTodayForecast, tagDates, CONDITIONS, localDate } from './weather.js';
 import { findHabitMatches, customerHabits, runAutomations, startScheduler } from './habits.js';
-import { runCampaign, providerConfig, smsLive, emailLive } from './messaging.js';
+import { providerConfig, smsLive, emailLive } from './messaging.js';
+import { enqueueCampaign, capReason, campaignStats, inSendWindow, recoverInterrupted, startWorker, handleTwilioStatus, handleSendgridEvents } from './queue.js';
+import { handleInbound } from './inbound.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -20,13 +22,24 @@ export function twilioSignature(authToken, url, params) {
   return createHmac('sha1', authToken).update(data).digest('base64');
 }
 
+export function verifySendgridSignature(publicKeyB64, signature, timestamp, rawBody) {
+  try {
+    const key = createPublicKey({ key: Buffer.from(publicKeyB64, 'base64'), format: 'der', type: 'spki' });
+    return cryptoVerify('sha256', Buffer.concat([Buffer.from(String(timestamp)), rawBody]), key, Buffer.from(String(signature), 'base64'));
+  } catch {
+    return false;
+  }
+}
+
 /** Builds the WHERE clause for a broadcast audience. */
 function audienceQuery(channel, filter = {}) {
   const where = [];
   const args = [];
-  if (channel === 'sms') where.push('c.sms_opt_in = 1 AND c.phone IS NOT NULL');
-  else if (channel === 'email') where.push('c.email_opt_in = 1 AND c.email IS NOT NULL');
-  else where.push('((c.sms_opt_in = 1 AND c.phone IS NOT NULL) OR (c.email_opt_in = 1 AND c.email IS NOT NULL))');
+  const sms = 'c.sms_opt_in = 1 AND c.phone IS NOT NULL AND c.phone_invalid = 0';
+  const email = 'c.email_opt_in = 1 AND c.email IS NOT NULL AND c.email_invalid = 0';
+  if (channel === 'sms') where.push(sms);
+  else if (channel === 'email') where.push(email);
+  else where.push(`((${sms}) OR (${email}))`);
 
   const days = (n) => `-${Math.max(0, Math.floor(Number(n)))} days`;
   if (Number(filter.visited_within_days) > 0) {
@@ -45,9 +58,15 @@ function audienceQuery(channel, filter = {}) {
   return { sql: where.join(' AND '), args };
 }
 
+const csvCell = (v) => {
+  const s = String(v ?? '');
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
 export function createApp(db, { env = process.env, fetchImpl = fetch } = {}) {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   const cfg = () => providerConfig(env);
 
   app.get('/health', (req, res) => res.json({ ok: true }));
@@ -56,37 +75,57 @@ export function createApp(db, { env = process.env, fetchImpl = fetch } = {}) {
   const page = (title, body) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${title}</title><style>body{font-family:system-ui,sans-serif;max-width:420px;margin:15vh auto;padding:0 16px;text-align:center;color:#222}
 button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#222;color:#fff;cursor:pointer}</style></head><body>${body}</body></html>`;
+  const byToken = (t) => db.prepare('SELECT id FROM customers WHERE unsubscribe_token = ?').get(String(t ?? ''));
 
+  // The link in the email body shows a confirm button (so link scanners can't unsubscribe people by accident).
   app.get('/unsubscribe', (req, res) => {
-    const c = db.prepare('SELECT id FROM customers WHERE unsubscribe_token = ?').get(String(req.query.t ?? ''));
-    if (!c) return res.status(404).send(page('Not found', '<p>This unsubscribe link is not valid.</p>'));
+    if (!byToken(req.query.t)) return res.status(404).send(page('Not found', '<p>This unsubscribe link is not valid.</p>'));
     const t = String(req.query.t).replace(/[^a-f0-9]/g, '');
     res.send(page('Unsubscribe', `<h2>Unsubscribe from emails?</h2>
 <form method="post" action="/unsubscribe?t=${t}"><button type="submit">Yes, unsubscribe me</button></form>`));
   });
-  app.post('/unsubscribe', (req, res) => {
-    const c = db.prepare('SELECT id FROM customers WHERE unsubscribe_token = ?').get(String(req.query.t ?? ''));
+  // POST is both the confirm button and RFC 8058 one-click unsubscribe from Gmail/Yahoo.
+  app.post('/unsubscribe', express.urlencoded({ extended: false }), (req, res) => {
+    const c = byToken(req.query.t);
     if (!c) return res.status(404).send(page('Not found', '<p>This unsubscribe link is not valid.</p>'));
-    optOut(db, c.id, 'email');
+    const oneClick = req.body?.['List-Unsubscribe'] === 'One-Click';
+    optOut(db, c.id, 'email', oneClick ? 'One-click unsubscribe (mail app)' : 'Unsubscribe link in email');
     res.send(page('Unsubscribed', '<h2>You are unsubscribed.</h2><p>You will not get any more marketing emails from us.</p>'));
   });
 
   // ---------- Webhooks ----------
-  // Twilio inbound SMS: handles STOP / START keywords.
-  app.post('/api/webhooks/twilio', express.urlencoded({ extended: false }), (req, res) => {
+  const twilioVerified = (req) => {
     const c = cfg();
-    if (c.twilioToken) {
-      const expected = twilioSignature(c.twilioToken, c.publicUrl + req.originalUrl, req.body);
-      if (!safeEqual(expected, req.get('X-Twilio-Signature') ?? '')) return res.status(403).send('Bad signature');
-    }
-    const from = normalizePhone(req.body.From);
-    const word = String(req.body.Body ?? '').trim().toUpperCase();
-    const cust = from && db.prepare('SELECT id FROM customers WHERE phone = ?').get(from);
-    if (cust) {
-      if (['STOP', 'STOPALL', 'UNSUBSCRIBE', 'CANCEL', 'END', 'QUIT', 'OPTOUT', 'REVOKE'].includes(word)) optOut(db, cust.id, 'sms');
-      else if (['START', 'YES', 'UNSTOP'].includes(word)) optIn(db, cust.id, 'sms');
-    }
-    res.type('text/xml').send('<Response></Response>');
+    if (!c.twilioToken) return true; // dry-run setups
+    return safeEqual(twilioSignature(c.twilioToken, c.publicUrl + req.originalUrl, req.body), req.get('X-Twilio-Signature') ?? '');
+  };
+  const xml = (s) => String(s).replace(/[<>&]/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[ch]));
+
+  // Texts customers send to your number.
+  app.post('/api/webhooks/twilio', express.urlencoded({ extended: false }), (req, res) => {
+    if (!twilioVerified(req)) return res.status(403).send('Bad signature');
+    const { reply } = handleInbound(db, { from: req.body.From, body: req.body.Body }, getSettings(db));
+    res.type('text/xml').send(reply ? `<Response><Message>${xml(reply)}</Message></Response>` : '<Response></Response>');
+  });
+
+  // Delivery reports for texts we sent.
+  app.post('/api/webhooks/twilio-status', express.urlencoded({ extended: false }), (req, res) => {
+    if (!twilioVerified(req)) return res.status(403).send('Bad signature');
+    handleTwilioStatus(db, req.body);
+    res.sendStatus(204);
+  });
+
+  // Delivery / bounce / spam reports for emails.
+  app.post('/api/webhooks/sendgrid', express.raw({ type: '*/*', limit: '5mb' }), (req, res) => {
+    const c = cfg();
+    const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
+    const signed = c.sendgridWebhookKey && verifySendgridSignature(c.sendgridWebhookKey,
+      req.get('X-Twilio-Email-Event-Webhook-Signature'), req.get('X-Twilio-Email-Event-Webhook-Timestamp'), raw);
+    const tokenOk = c.webhookSecret && safeEqual(c.webhookSecret, req.query.token ?? '');
+    if (!signed && !tokenOk) return res.status(403).send('Unverified');
+    let events;
+    try { events = JSON.parse(raw.toString('utf8')); } catch { return res.status(400).send('Bad JSON'); }
+    res.json({ processed: handleSendgridEvents(db, events) });
   });
 
   // Orders from the POS, Zapier, etc.
@@ -107,15 +146,22 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     }));
     const result = importOrders(db, orders);
     try { await ensureWeather(db, getSettings(db), result.dates, fetchImpl); } catch (e) { result.weather_error = e.message; }
+    delete result.dates;
     res.json(result);
   });
 
-  // ---------- Dashboard login (everything below) ----------
+  // ---------- Dashboard login (everything below), with brute-force protection ----------
+  const failures = new Map(); // ip -> [timestamps]
   app.use((req, res, next) => {
+    const ip = req.ip ?? 'unknown';
+    const recent = (failures.get(ip) ?? []).filter((t) => Date.now() - t < 15 * 60_000);
+    if (recent.length >= 10) return res.status(429).send('Too many failed logins. Try again in 15 minutes.');
     const [scheme, encoded] = (req.get('Authorization') ?? '').split(' ');
     if (scheme === 'Basic' && encoded) {
       const [user, ...rest] = Buffer.from(encoded, 'base64').toString().split(':');
-      if (user === 'admin' && safeEqual(rest.join(':'), env.ADMIN_PASSWORD)) return next();
+      if (user === 'admin' && safeEqual(rest.join(':'), env.ADMIN_PASSWORD)) { failures.delete(ip); return next(); }
+      recent.push(Date.now());
+      failures.set(ip, recent);
     }
     res.set('WWW-Authenticate', 'Basic realm="Restaurant Messenger"').status(401).send('Login required');
   });
@@ -130,17 +176,30 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
 
   app.get('/api/stats', (req, res) => {
     const one = (sql, ...a) => db.prepare(sql).get(...a);
+    const settings = getSettings(db);
+    let lastAuto = null;
+    try { lastAuto = settings.last_auto_status ? JSON.parse(settings.last_auto_status) : null; } catch { /* ignore */ }
     res.json({
       customers: one('SELECT COUNT(*) n FROM customers').n,
-      sms_opted_in: one('SELECT COUNT(*) n FROM customers WHERE sms_opt_in = 1 AND phone IS NOT NULL').n,
-      email_opted_in: one('SELECT COUNT(*) n FROM customers WHERE email_opt_in = 1 AND email IS NOT NULL').n,
+      sms_opted_in: one('SELECT COUNT(*) n FROM customers WHERE sms_opt_in = 1 AND phone IS NOT NULL AND phone_invalid = 0').n,
+      email_opted_in: one('SELECT COUNT(*) n FROM customers WHERE email_opt_in = 1 AND email IS NOT NULL AND email_invalid = 0').n,
       orders: one('SELECT COUNT(*) n FROM orders').n,
-      orders_missing_weather: one('SELECT COUNT(*) n FROM orders o LEFT JOIN weather_days w ON w.date = o.date WHERE w.date IS NULL').n,
-      messages_30d: one("SELECT COUNT(*) n FROM messages WHERE created_at >= datetime('now','-30 days') AND status IN ('sent','dry_run')").n,
+      orders_missing_weather: one('SELECT COUNT(*) n FROM orders WHERE weather IS NULL').n,
+      messages_30d: one("SELECT COUNT(*) n FROM messages WHERE created_at >= datetime('now','-30 days') AND status IN ('sent','delivered','dry_run')").n,
+      queued: one("SELECT COUNT(*) n FROM messages WHERE status = 'queued'").n,
+      in_send_window: inSendWindow(settings),
+      inbox_unhandled: one('SELECT COUNT(*) n FROM inbound_messages WHERE handled = 0').n,
+      warnings: {
+        tmobile_cap_7d: one("SELECT COUNT(*) n FROM messages WHERE error_code = '30023' AND updated_at >= datetime('now','-7 days')").n,
+        carrier_filtered_7d: one("SELECT COUNT(*) n FROM messages WHERE error_code = '30007' AND updated_at >= datetime('now','-7 days')").n,
+        unknown: one("SELECT COUNT(*) n FROM messages WHERE status = 'unknown'").n,
+        spam_reports_30d: one("SELECT COUNT(*) n FROM consent_log WHERE source = 'Marked our email as spam' AND created_at >= datetime('now','-30 days')").n,
+      },
+      last_auto: lastAuto,
       sms_live: smsLive(cfg()),
       email_live: emailLive(cfg()),
-      settings: getSettings(db),
-      weather_breakdown: db.prepare('SELECT w.condition, COUNT(*) n FROM orders o JOIN weather_days w ON w.date = o.date GROUP BY w.condition').all(),
+      settings,
+      weather_breakdown: db.prepare('SELECT weather AS condition, COUNT(*) n FROM orders WHERE weather IS NOT NULL GROUP BY weather').all(),
     });
   });
 
@@ -157,7 +216,13 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
   });
 
   app.post('/api/customers', (req, res) => {
-    const r = upsertCustomer(db, req.body ?? {});
+    const b = req.body ?? {};
+    for (const ch of ['sms', 'email']) {
+      if (b[`${ch}_opt_in`] && !String(b[`${ch}_consent_source`] ?? '').trim()) {
+        return res.status(400).json({ error: `Say how the customer gave ${ch === 'sms' ? 'text' : 'email'} consent` });
+      }
+    }
+    const r = upsertCustomer(db, b);
     if (!r) return res.status(400).json({ error: 'A valid phone or email is required' });
     res.json(r);
   });
@@ -166,19 +231,27 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     const c = db.prepare('SELECT * FROM customers WHERE id = ?').get(req.params.id);
     if (!c) return res.status(404).json({ error: 'Not found' });
     delete c.unsubscribe_token;
-    const orders = db.prepare(`SELECT o.id, o.date, o.ordered_at, w.condition, w.temp_max, GROUP_CONCAT(oi.item, ', ') AS items
-      FROM orders o LEFT JOIN weather_days w ON w.date = o.date LEFT JOIN order_items oi ON oi.order_id = o.id
-      WHERE o.customer_id = ? GROUP BY o.id ORDER BY o.date DESC LIMIT 100`).all(c.id);
-    const messages = db.prepare('SELECT channel, body, status, created_at FROM messages WHERE customer_id = ? ORDER BY id DESC LIMIT 50').all(c.id);
-    res.json({ customer: c, habits: customerHabits(db, c.id), orders, messages });
+    const orders = db.prepare(`SELECT o.id, o.date, o.hour, o.weather AS condition, GROUP_CONCAT(oi.item, ', ') AS items
+      FROM orders o LEFT JOIN order_items oi ON oi.order_id = o.id
+      WHERE o.customer_id = ? GROUP BY o.id ORDER BY o.date DESC, o.hour DESC LIMIT 100`).all(c.id);
+    const messages = db.prepare('SELECT channel, body, status, skip_reason, error, created_at FROM messages WHERE customer_id = ? ORDER BY id DESC LIMIT 50').all(c.id);
+    const consent = db.prepare('SELECT channel, action, source, detail, created_at FROM consent_log WHERE customer_id = ? ORDER BY id DESC').all(c.id);
+    res.json({ customer: c, habits: customerHabits(db, c.id), orders, messages, consent });
   });
 
+  // Staff changes to consent. Opting someone in requires saying how they consented.
   app.patch('/api/customers/:id', (req, res) => {
     const id = Number(req.params.id);
+    const c = db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
+    if (!c) return res.status(404).json({ error: 'Not found' });
     for (const ch of ['sms', 'email']) {
       const v = req.body?.[`${ch}_opt_in`];
-      if (v === true) optIn(db, id, ch);
-      if (v === false) optOut(db, id, ch);
+      if (v === true && !c[`${ch}_opt_in`]) {
+        const source = String(req.body?.[`${ch}_consent_source`] ?? '').trim();
+        if (!source) return res.status(400).json({ error: 'Say how the customer gave consent' });
+        optIn(db, id, ch, `Staff: ${source}`);
+      }
+      if (v === false && c[`${ch}_opt_in`]) optOut(db, id, ch, 'Staff removed consent', req.body?.note ?? null);
     }
     res.json({ ok: true });
   });
@@ -188,14 +261,29 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     res.json({ ok: true });
   });
 
+  // Every opt-in and opt-out ever recorded, for disputes and carrier audits.
+  app.get('/api/consent-log.csv', (req, res) => {
+    const rows = db.prepare(`SELECT l.created_at, c.first_name, c.last_name, c.phone, c.email, l.channel, l.action, l.source, l.detail
+      FROM consent_log l LEFT JOIN customers c ON c.id = l.customer_id ORDER BY l.id`).all();
+    const header = ['when_utc', 'first_name', 'last_name', 'phone', 'email', 'channel', 'action', 'source', 'detail'];
+    res.set('Content-Type', 'text/csv').set('Content-Disposition', `attachment; filename="consent-log-${localDate()}.csv"`)
+      .send([header.join(','), ...rows.map((r) => Object.values(r).map(csvCell).join(','))].join('\n'));
+  });
+
   // ----- Imports -----
   app.post('/api/import/customers', (req, res) => {
-    res.json(importCustomers(db, req.body?.rows ?? [], req.body?.defaults ?? {}));
+    const d = req.body?.defaults ?? {};
+    for (const ch of ['sms', 'email']) {
+      if (d[`${ch}_opt_in`] && !String(d[`${ch}_consent_source`] ?? '').trim()) {
+        return res.status(400).json({ error: `Describe how these customers gave ${ch === 'sms' ? 'text' : 'email'} consent` });
+      }
+    }
+    res.json(importCustomers(db, req.body?.rows ?? [], d));
   });
 
   app.post('/api/import/orders', wrap(async (req, res) => {
     const result = importOrders(db, req.body?.orders ?? []);
-    try { result.weather_days_added = await ensureWeather(db, getSettings(db), result.dates, fetchImpl); }
+    try { result.orders_tagged = await ensureWeather(db, getSettings(db), result.dates, fetchImpl); }
     catch (e) { result.weather_error = e.message; }
     delete result.dates;
     res.json(result);
@@ -203,7 +291,7 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
 
   app.post('/api/weather/backfill', wrap(async (req, res) => {
     const dates = db.prepare('SELECT DISTINCT date FROM orders').all().map((r) => r.date);
-    res.json({ added: await ensureWeather(db, getSettings(db), dates, fetchImpl) });
+    res.json({ orders_tagged: await ensureWeather(db, getSettings(db), dates, fetchImpl) });
   }));
 
   app.get('/api/weather/today', wrap(async (req, res) => {
@@ -213,10 +301,14 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
   // ----- Broadcasts -----
   app.post('/api/audience', (req, res) => {
     const { sql, args } = audienceQuery(req.body?.channel, req.body?.filter);
-    res.json({ count: db.prepare(`SELECT COUNT(*) n FROM customers c WHERE ${sql}`).get(...args).n });
+    const ids = db.prepare(`SELECT c.id FROM customers c WHERE ${sql}`).all(...args);
+    const settings = getSettings(db);
+    const chans = req.body?.channel === 'both' ? ['sms', 'email'] : [req.body?.channel];
+    const capped = ids.filter((r) => chans.every((ch) => capReason(db, settings, r.id, ch))).length;
+    res.json({ count: ids.length, capped, in_send_window: inSendWindow(settings), window_start: settings.send_window_start });
   });
 
-  app.post('/api/broadcast', wrap(async (req, res) => {
+  app.post('/api/broadcast', (req, res) => {
     const b = req.body ?? {};
     if (!['sms', 'email', 'both'].includes(b.channel)) return res.status(400).json({ error: 'Choose a channel' });
     if (b.channel !== 'email' && !String(b.sms_template ?? '').trim()) return res.status(400).json({ error: 'Text message is empty' });
@@ -226,44 +318,65 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     const { sql, args } = audienceQuery(b.channel, b.filter);
     const ids = db.prepare(`SELECT c.id FROM customers c WHERE ${sql}`).all(...args);
     if (ids.length === 0) return res.status(400).json({ error: 'No customers match this audience' });
-    const id = await runCampaign(db, {
-      name: b.name || `Broadcast ${localDate()}`,
-      kind: 'broadcast',
-      channel: b.channel,
-      recipients: ids.map((r) => ({ customer_id: r.id })),
-      content: b,
-      settings: getSettings(db),
-      cfg: cfg(),
-      fetchImpl,
+    const settings = getSettings(db);
+    const r = enqueueCampaign(db, {
+      name: b.name || `Blast ${localDate()}`, kind: 'broadcast', channel: b.channel,
+      recipients: ids.map((x) => ({ customer_id: x.id })), content: b, settings,
     });
-    res.json({ campaign_id: id, recipients: ids.length });
-  }));
+    res.json({ ...r, in_send_window: inSendWindow(settings), window_start: settings.send_window_start });
+  });
 
-  app.get('/api/campaigns', (req, res) => {
-    res.json(db.prepare('SELECT * FROM campaigns ORDER BY id DESC LIMIT 100').all());
+  app.get('/api/campaigns', (req, res) => res.json(campaignStats(db)));
+
+  // Stop whatever hasn't been sent yet.
+  app.post('/api/campaigns/:id/cancel', (req, res) => {
+    const n = db.prepare(`UPDATE messages SET status = 'skipped', skip_reason = 'cancelled', updated_at = datetime('now')
+      WHERE campaign_id = ? AND status = 'queued'`).run(req.params.id).changes;
+    res.json({ cancelled: n });
   });
 
   app.get('/api/messages', (req, res) => {
-    res.json(db.prepare(`SELECT m.*, c.first_name, c.last_name FROM messages m LEFT JOIN customers c ON c.id = m.customer_id
-      ORDER BY m.id DESC LIMIT 200`).all());
+    const status = String(req.query.status ?? '');
+    const rows = db.prepare(`SELECT m.*, c.first_name, c.last_name FROM messages m LEFT JOIN customers c ON c.id = m.customer_id
+      WHERE (? = '' OR m.status = ?) ORDER BY m.id DESC LIMIT 200`).all(status, status);
+    res.json(rows);
   });
 
-  // ----- Weather automations -----
+  // ----- Inbox -----
+  app.get('/api/inbox', (req, res) => {
+    res.json(db.prepare(`SELECT i.*, c.first_name, c.last_name, c.sms_opt_in FROM inbound_messages i
+      LEFT JOIN customers c ON c.id = i.customer_id ORDER BY i.handled, i.id DESC LIMIT 200`).all());
+  });
+  app.patch('/api/inbox/:id', (req, res) => {
+    db.prepare('UPDATE inbound_messages SET handled = ? WHERE id = ?').run(req.body?.handled ? 1 : 0, req.params.id);
+    res.json({ ok: true });
+  });
+  app.post('/api/inbox/:id/opt-out', (req, res) => {
+    const m = db.prepare('SELECT * FROM inbound_messages WHERE id = ?').get(req.params.id);
+    if (!m?.customer_id) return res.status(400).json({ error: 'This number is not a known customer' });
+    optOut(db, m.customer_id, 'sms', 'Staff: opted out from inbox reply', m.body.slice(0, 300));
+    db.prepare("UPDATE inbound_messages SET handled = 1, action_taken = 'opted_out_by_staff' WHERE id = ?").run(m.id);
+    res.json({ ok: true });
+  });
+
+  // ----- Weather reminders -----
   app.get('/api/rules', (req, res) => res.json(db.prepare('SELECT * FROM rules ORDER BY id').all()));
 
   app.put('/api/rules/:id', (req, res) => {
     const r = req.body ?? {};
     if (!CONDITIONS.includes(r.condition)) return res.status(400).json({ error: 'Unknown weather condition' });
     if (!['sms', 'email', 'both'].includes(r.channel)) return res.status(400).json({ error: 'Unknown channel' });
-    db.prepare(`UPDATE rules SET name=?, condition=?, channel=?, sms_template=?, email_subject=?, email_template=?, min_matches=?, enabled=? WHERE id=?`)
+    db.prepare(`UPDATE rules SET name=?, condition=?, channel=?, sms_template=?, email_subject=?, email_template=?,
+      min_matches=?, min_lift=?, max_age_days=?, enabled=? WHERE id=?`)
       .run(r.name, r.condition, r.channel, r.sms_template ?? '', r.email_subject ?? '', r.email_template ?? '',
-        Math.max(1, Number(r.min_matches) || 1), r.enabled ? 1 : 0, req.params.id);
+        Math.max(1, Number(r.min_matches) || 1), Math.max(0, Number(r.min_lift) || 0), Math.max(30, Number(r.max_age_days) || 365),
+        r.enabled ? 1 : 0, req.params.id);
     res.json({ ok: true });
   });
 
   app.post('/api/rules', (req, res) => {
-    const info = db.prepare(`INSERT INTO rules (name, condition, channel, sms_template, email_subject, email_template, min_matches, enabled)
-      VALUES ('New reminder', 'rainy', 'sms', 'Hi {first_name}! Time for a {item} at {restaurant}?', '', '', 1, 0)`).run();
+    const info = db.prepare(`INSERT INTO rules (name, condition, channel, sms_template, enabled)
+      VALUES ('New reminder', 'rainy', 'sms', 'Hi {first_name}! Time for a {item} at {restaurant}?', 0)`).run();
     res.json({ id: Number(info.lastInsertRowid) });
   });
 
@@ -275,31 +388,46 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
   app.get('/api/rules/:id/preview', (req, res) => {
     const rule = db.prepare('SELECT * FROM rules WHERE id = ?').get(req.params.id);
     if (!rule) return res.status(404).json({ error: 'Not found' });
-    const matches = findHabitMatches(db, rule.condition, {
-      minMatches: rule.min_matches, channel: rule.channel, cooldownDays: Number(getSettings(db).cooldown_days || 0),
-    });
+    const matches = findHabitMatches(db, rule);
     res.json({ count: matches.length, sample: matches.slice(0, 25) });
   });
 
-  // Run now. Optional `condition` pretends today has that weather (for testing; runs in whatever mode is configured).
+  // Test run: pretend today has this weather. Uses whatever mode is configured (live sends are real).
   app.post('/api/automations/run', wrap(async (req, res) => {
     const condition = req.body?.condition;
-    const forecast = CONDITIONS.includes(condition) ? { date: localDate(), condition, simulated: true } : null;
-    res.json(await runAutomations(db, { force: true, forecast, fetchImpl, cfg: cfg() }));
+    if (!CONDITIONS.includes(condition)) return res.status(400).json({ error: 'Pick a weather condition' });
+    const result = await runAutomations(db, { force: true, test: true, forecast: { date: localDate(), condition, simulated: true }, fetchImpl });
+    res.json({ ...result, in_send_window: inSendWindow(getSettings(db)) });
   }));
 
   // ----- Settings -----
   app.get('/api/settings', (req, res) => res.json(getSettings(db)));
   app.put('/api/settings', (req, res) => {
     const before = getSettings(db);
+    const next = { ...before };
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
-      if (key === 'last_auto_run') continue;
-      if (req.body?.[key] !== undefined) setSetting(db, key, req.body[key]);
+      if (['last_auto_run', 'last_auto_status', 'last_backup'].includes(key)) continue;
+      if (req.body?.[key] !== undefined) next[key] = String(req.body[key]);
     }
-    const after = getSettings(db);
-    if (['hot_threshold', 'cold_threshold'].some((k) => before[k] !== after[k])) reclassifyAll(db, after);
-    if (['latitude', 'longitude', 'temperature_unit'].some((k) => before[k] !== after[k])) db.exec('DELETE FROM weather_days');
-    res.json(after);
+    const time = /^\d{2}:\d{2}$/;
+    if (![next.send_window_start, next.send_window_end, next.send_time].every((t) => time.test(t))) {
+      return res.status(400).json({ error: 'Times must look like 09:00' });
+    }
+    if (next.send_window_start < '08:00' || next.send_window_end > '21:00' || next.send_window_start >= next.send_window_end) {
+      return res.status(400).json({ error: 'Sending hours must be within 8:00 AM - 9:00 PM (federal quiet hours). Some states are stricter.' });
+    }
+    if (next.send_time < next.send_window_start || next.send_time >= next.send_window_end) {
+      return res.status(400).json({ error: 'The daily reminder time must be inside the sending hours' });
+    }
+    const open = Number(next.business_open_hour), close = Number(next.business_close_hour);
+    if (!(open >= 0 && close <= 24 && open < close)) return res.status(400).json({ error: 'Check the business hours' });
+    for (const [k, v] of Object.entries(next)) if (v !== before[k]) setSetting(db, k, v);
+    if (['latitude', 'longitude', 'temperature_unit'].some((k) => before[k] !== next[k])) {
+      db.exec('DELETE FROM weather_hours; DELETE FROM weather_days; UPDATE orders SET weather = NULL;');
+    } else if (['hot_threshold', 'cold_threshold', 'business_open_hour', 'business_close_hour'].some((k) => before[k] !== next[k])) {
+      tagDates(db, next);
+    }
+    res.json(getSettings(db));
   });
 
   return app;
@@ -307,17 +435,23 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
 
 // Start the server when run directly.
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  if (!process.env.ADMIN_PASSWORD) {
-    console.error('Set ADMIN_PASSWORD in .env before starting (see .env.example).');
+  if (!process.env.ADMIN_PASSWORD || process.env.ADMIN_PASSWORD.length < 12) {
+    console.error('Set ADMIN_PASSWORD (at least 12 characters) in .env before starting (see .env.example).');
     process.exit(1);
   }
   const db = openDb();
+  const recovered = recoverInterrupted(db);
+  if (recovered) console.warn(`${recovered} message(s) were mid-send when the server stopped; marked "unknown" (not resent).`);
   const app = createApp(db);
   const port = Number(process.env.PORT) || 3000;
   app.listen(port, () => {
     const c = providerConfig();
     console.log(`Restaurant Messenger running on http://localhost:${port} (login: admin / your ADMIN_PASSWORD)`);
     console.log(`Texts: ${smsLive(c) ? 'LIVE via Twilio' : 'DRY RUN'}   Emails: ${emailLive(c) ? 'LIVE via SendGrid' : 'DRY RUN'}`);
+    if ((smsLive(c) || emailLive(c)) && !c.publicUrl.startsWith('https://')) {
+      console.warn('PUBLIC_URL is not https - delivery reports, STOP handling and unsubscribe links will not work.');
+    }
   });
+  startWorker(db);
   startScheduler(db);
 }

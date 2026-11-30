@@ -8,7 +8,10 @@ export function providerConfig(env = process.env) {
     twilioFrom: env.TWILIO_FROM_NUMBER || '',
     twilioService: env.TWILIO_MESSAGING_SERVICE_SID || '',
     sendgridKey: env.SENDGRID_API_KEY || '',
+    sendgridWebhookKey: env.SENDGRID_WEBHOOK_PUBLIC_KEY || '',
     emailFrom: env.EMAIL_FROM || '',
+    alertEmail: env.ALERT_EMAIL || '',
+    webhookSecret: env.WEBHOOK_SECRET || '',
     publicUrl: (env.PUBLIC_URL || 'http://localhost:3000').replace(/\/$/, ''),
   };
 }
@@ -19,6 +22,7 @@ export function smsLive(cfg) {
 export function emailLive(cfg) {
   return Boolean(cfg.sendgridKey && cfg.emailFrom);
 }
+const isPublic = (url) => /^https:\/\//.test(url) && !/localhost|127\.0\.0\.1/.test(url);
 
 export function render(template, vars) {
   return String(template ?? '').replace(/\{(\w+)\}/g, (m, key) => {
@@ -47,11 +51,13 @@ ${escapeHtml(text).replace(/\n/g, '<br>')}
   return { textBody, html, unsub };
 }
 
+/** Returns { status: 'sent'|'dry_run'|'failed', provider_id?, error?, error_code? } */
 export async function sendSms({ to, body, cfg, fetchImpl = fetch }) {
   if (!smsLive(cfg)) return { status: 'dry_run' };
   const form = new URLSearchParams({ To: to, Body: body });
   if (cfg.twilioService) form.set('MessagingServiceSid', cfg.twilioService);
   else form.set('From', cfg.twilioFrom);
+  if (isPublic(cfg.publicUrl)) form.set('StatusCallback', `${cfg.publicUrl}/api/webhooks/twilio-status`);
   const res = await fetchImpl(`https://api.twilio.com/2010-04-01/Accounts/${cfg.twilioSid}/Messages.json`, {
     method: 'POST',
     headers: {
@@ -61,20 +67,23 @@ export async function sendSms({ to, body, cfg, fetchImpl = fetch }) {
     body: form,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) return { status: 'failed', error: data.message || `Twilio error ${res.status}` };
+  if (!res.ok) return { status: 'failed', error: data.message || `Twilio error ${res.status}`, error_code: data.code != null ? String(data.code) : null };
   return { status: 'sent', provider_id: data.sid };
 }
 
-export async function sendEmail({ to, subject, textBody, html, unsub, settings, cfg, fetchImpl = fetch }) {
+export async function sendEmail({ to, subject, textBody, html, unsub, settings, cfg, messageId = null, fetchImpl = fetch }) {
   if (!emailLive(cfg)) return { status: 'dry_run' };
+  const personalization = { to: [{ email: to }] };
+  if (messageId != null) personalization.custom_args = { msg_id: String(messageId) };
   const res = await fetchImpl('https://api.sendgrid.com/v3/mail/send', {
     method: 'POST',
     headers: { Authorization: `Bearer ${cfg.sendgridKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      personalizations: [{ to: [{ email: to }] }],
+      personalizations: [personalization],
       from: { email: cfg.emailFrom, name: settings.restaurant_name },
       subject,
-      headers: { 'List-Unsubscribe': `<${unsub}>` },
+      // RFC 8058 one-click unsubscribe (Gmail/Yahoo bulk-sender requirement).
+      headers: unsub ? { 'List-Unsubscribe': `<${unsub}>`, 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } : undefined,
       content: [
         { type: 'text/plain', value: textBody },
         { type: 'text/html', value: html },
@@ -85,61 +94,10 @@ export async function sendEmail({ to, subject, textBody, html, unsub, settings, 
   return { status: 'sent', provider_id: res.headers.get('x-message-id') };
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/**
- * Create a campaign and send it.
- * recipients: [{ customer_id, item?, rule_id? }]
- * content: { sms_template, email_subject, email_template }
- * channel: 'sms' | 'email' | 'both'
- * Returns the campaign id; sending continues in the background unless `wait` is true.
- */
-export async function runCampaign(db, { name, kind, channel, recipients, content, settings, cfg = providerConfig(), fetchImpl = fetch, wait = false }) {
-  const channels = channel === 'both' ? ['sms', 'email'] : [channel];
-  const info = db.prepare('INSERT INTO campaigns (name, kind, channel, total, status) VALUES (?, ?, ?, ?, ?)')
-    .run(name, kind, channel, recipients.length * channels.length, 'sending');
-  const campaignId = Number(info.lastInsertRowid);
-
-  const work = (async () => {
-    const getCustomer = db.prepare('SELECT * FROM customers WHERE id = ?');
-    const logMsg = db.prepare(`INSERT INTO messages (customer_id, campaign_id, rule_id, channel, to_addr, body, status, error, provider_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    const bump = (col) => db.prepare(`UPDATE campaigns SET ${col} = ${col} + 1 WHERE id = ?`).run(campaignId);
-    const interval = Number(settings.sms_interval_ms ?? 250);
-
-    for (const r of recipients) {
-      const c = getCustomer.get(r.customer_id); // re-read: opt-outs can arrive mid-campaign
-      for (const ch of channels) {
-        const addr = ch === 'sms' ? c?.phone : c?.email;
-        const optedIn = ch === 'sms' ? c?.sms_opt_in : c?.email_opt_in;
-        if (!c || !addr || !optedIn) { bump('skipped'); continue; }
-        const vars = { first_name: c.first_name, last_name: c.last_name, item: r.item ?? '', restaurant: settings.restaurant_name };
-        let result, body;
-        try {
-          if (ch === 'sms') {
-            body = withSmsFooter(render(content.sms_template, vars));
-            result = await sendSms({ to: addr, body, cfg, fetchImpl });
-            if (result.status === 'sent' && interval > 0) await sleep(interval);
-          } else {
-            const subject = render(content.email_subject, vars);
-            const text = render(content.email_template, vars);
-            const email = buildEmail({ text, customer: c, settings, cfg });
-            body = `${subject}\n\n${email.textBody}`;
-            result = await sendEmail({ to: addr, subject, ...email, settings, cfg, fetchImpl });
-          }
-        } catch (e) {
-          result = { status: 'failed', error: e.message };
-        }
-        logMsg.run(c.id, campaignId, r.rule_id ?? null, ch, addr, body ?? '', result.status, result.error ?? null, result.provider_id ?? null);
-        bump(result.status === 'failed' ? 'failed' : 'sent');
-      }
-    }
-    db.prepare("UPDATE campaigns SET status = 'done' WHERE id = ?").run(campaignId);
-  })().catch((e) => {
-    console.error('Campaign failed', e);
-    db.prepare("UPDATE campaigns SET status = 'error' WHERE id = ?").run(campaignId);
-  });
-
-  if (wait) await work;
-  return campaignId;
+/** Plain email to the owner (failure alerts). No-op unless ALERT_EMAIL and SendGrid are set. */
+export async function sendAlert(cfg, settings, subject, text, fetchImpl = fetch) {
+  if (!cfg.alertEmail || !emailLive(cfg)) return;
+  const html = `<pre style="font-family:Arial,sans-serif">${escapeHtml(text)}</pre>`;
+  await sendEmail({ to: cfg.alertEmail, subject: `[${settings.restaurant_name} Messenger] ${subject}`, textBody: text, html, settings, cfg, fetchImpl })
+    .catch((e) => console.error('Alert email failed:', e.message));
 }

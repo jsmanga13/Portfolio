@@ -1,54 +1,87 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { openDb, getSettings, setSetting } from '../src/db.js';
-import { normalizePhone, importCustomers, importOrders, orderLocalDate, optOut } from '../src/customers.js';
-import { classifyDay, ensureWeather } from '../src/weather.js';
-import { findHabitMatches, runAutomations } from '../src/habits.js';
-import { render, withSmsFooter, runCampaign } from '../src/messaging.js';
+import { normalizePhone, importCustomers, importOrders, orderLocalTime, optOut } from '../src/customers.js';
+import { classifyDayHours, classifyOrderHour, ensureWeather, localDate } from '../src/weather.js';
+import { scoreHabits, findHabitMatches, runAutomations, ignoredMatcher } from '../src/habits.js';
+import { render, withSmsFooter } from '../src/messaging.js';
+import { enqueueCampaign, processQueue, recoverInterrupted, handleTwilioStatus, handleSendgridEvents, inSendWindow } from '../src/queue.js';
+import { classifyInbound } from '../src/inbound.js';
 import { createApp, twilioSignature } from '../src/server.js';
 
-const S = { hot_threshold: 85, cold_threshold: 45 };
+const S = { hot_threshold: 85, cold_threshold: 45, business_open_hour: 7, business_close_hour: 19 };
+const daysAgo = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return localDate(d); };
+const hours = (fn) => Array.from({ length: 24 }, (_, hour) => ({ hour, weather_code: 1, temp: 60, precip: 0, ...fn(hour) }));
 
-// Fake Open-Meteo: 2025-03-03 rainy, 2025-03-04 nice, 2025-07-10 hot.
-const WEATHER = {
-  '2025-03-03': [61, 55, 8.2],
-  '2025-03-04': [1, 60, 0],
-  '2025-03-05': [63, 50, 4],
-  '2025-07-10': [0, 92, 0],
+// ---- Fake weather: per-date hourly patterns ----
+const PATTERNS = {
+  rainyMorning: (h) => (h >= 7 && h <= 11 ? { weather_code: 61, precip: 1.2, temp: 52 } : { temp: 55 }),
+  rainyAllDay: () => ({ weather_code: 63, precip: 2, temp: 50 }),
+  overnightRain: (h) => (h < 5 ? { weather_code: 61, precip: 3 } : { temp: 62 }),
+  dry: () => ({ temp: 65 }),
+  hot: (h) => ({ temp: h >= 11 && h <= 16 ? 93 : 78 }),
 };
+const WEATHER = new Map();
+function setWeather(date, pattern) { WEATHER.set(date, hours(PATTERNS[pattern])); }
+
 function fakeFetch(calls = []) {
   return async (url, opts) => {
     calls.push({ url: String(url), opts });
     const u = new URL(url);
     if (u.hostname.includes('open-meteo')) {
-      const days = Object.keys(WEATHER).filter((d) => d >= (u.searchParams.get('start_date') ?? '') && d <= (u.searchParams.get('end_date') ?? '9999'));
-      return new Response(JSON.stringify({ daily: {
-        time: days, weather_code: days.map((d) => WEATHER[d][0]),
-        temperature_2m_max: days.map((d) => WEATHER[d][1]), precipitation_sum: days.map((d) => WEATHER[d][2]),
-      } }));
+      const start = u.searchParams.get('start_date') ?? daysAgo(8);
+      const end = u.searchParams.get('end_date') ?? localDate();
+      const time = [], weather_code = [], temperature_2m = [], precipitation = [];
+      for (const [date, hs] of [...WEATHER].sort()) {
+        if (date < start || date > end) continue;
+        for (const h of hs) {
+          time.push(`${date}T${String(h.hour).padStart(2, '0')}:00`);
+          weather_code.push(h.weather_code); temperature_2m.push(h.temp); precipitation.push(h.precip);
+        }
+      }
+      return new Response(JSON.stringify({ hourly: { time, weather_code, temperature_2m, precipitation } }));
     }
-    if (u.hostname === 'api.twilio.com') return new Response(JSON.stringify({ sid: 'SM' + calls.length }), { status: 201 });
+    if (u.hostname === 'api.twilio.com') {
+      const to = new URLSearchParams(opts.body).get('To');
+      if (to === '+15559990000') return new Response(JSON.stringify({ code: 21610, message: 'Attempt to send to unsubscribed recipient' }), { status: 400 });
+      return new Response(JSON.stringify({ sid: 'SM' + calls.length }), { status: 201 });
+    }
+    if (u.hostname === 'api.sendgrid.com') return new Response('', { status: 202, headers: { 'x-message-id': 'sg' + calls.length } });
     throw new Error('unexpected fetch ' + url);
   };
 }
 
+const LIVE = { twilioSid: 'AC1', twilioToken: 'tok', twilioFrom: '+15550000000', sendgridKey: 'k', emailFrom: 'a@b.co', publicUrl: 'https://x.test' };
+const NOON = () => { const d = new Date(); d.setHours(12, 0, 0, 0); return d; };
+
+// Ana: cappuccino on 3 rainy mornings, iced latte on dry days -> rainy habit "Cappuccino".
+// Ben: no consent. Cy: always orders Mocha in any weather (lift 1.0). Di: one rainy chai only.
 async function seeded() {
   const db = openDb(':memory:');
+  setSetting(db, 'sms_interval_ms', '0');
   importCustomers(db, [
-    { name: 'Ana Ruiz', phone: '(555) 123-4567', email: 'ana@example.com', sms_opt_in: 'yes' },
-    { first_name: 'Ben', phone: '555-222-3333', sms_opt_in: 'no' },
-    { first_name: 'Cy', phone: '5554445555', sms_opt_in: 'Y' },
+    { name: 'Ana Ruiz', phone: '(555) 123-4567', email: 'ana@example.com', sms_opt_in: 'yes', sms_consent_source: 'Paper form', email_opt_in: 'yes', email_consent_source: 'Paper form' },
+    { first_name: 'Ben', phone: '555-222-3333' },
+    { first_name: 'Cy', phone: '5554445555', sms_opt_in: 'Y', sms_consent_source: 'Tablet sign-up' },
+    { first_name: 'Di', phone: '5556667777', sms_opt_in: 'Y', sms_consent_source: 'Tablet sign-up' },
   ]);
-  const r = importOrders(db, [
-    { external_id: '1', ordered_at: '2025-03-03 08:10', phone: '5551234567', items: ['Cappuccino', 'Croissant'] },
-    { external_id: '2', ordered_at: '2025-03-05 09:00', phone: '5551234567', items: ['cappuccino'] },
-    { external_id: '3', ordered_at: '2025-03-04 09:00', phone: '5551234567', items: ['Iced Latte'] },
-    { external_id: '4', ordered_at: '2025-03-03 12:00', phone: '5552223333', items: ['Mocha'] },
-    { external_id: '5', ordered_at: '2025-03-03 13:00', phone: '5554445555', items: ['Chai'] },
-    { external_id: '5', ordered_at: '2025-03-03 13:00', phone: '5554445555', items: ['Chai'] }, // duplicate
-  ]);
-  assert.equal(r.imported, 5);
-  assert.equal(r.duplicates, 1);
+  const R = [daysAgo(3), daysAgo(10), daysAgo(20)];
+  const D = [daysAgo(4), daysAgo(11), daysAgo(21), daysAgo(30)];
+  R.forEach((d) => setWeather(d, 'rainyMorning'));
+  D.forEach((d) => setWeather(d, 'dry'));
+  setWeather(daysAgo(5), 'overnightRain');
+  const orders = [];
+  let id = 0;
+  const add = (phone, date, time, items) => orders.push({ external_id: String(++id), ordered_at: `${date} ${time}`, phone, items });
+  R.forEach((d) => add('5551234567', d, '08:15', ['Cappuccino', 'Oat milk']));
+  D.forEach((d) => add('5551234567', d, '08:15', ['Iced Latte']));
+  add('5551234567', daysAgo(5), '09:00', ['Iced Latte']); // overnight rain -> not a rainy order
+  R.forEach((d) => add('5552223333', d, '08:00', ['Mocha']));
+  [...R, ...D].forEach((d) => add('5554445555', d, '10:00', ['Mocha']));
+  add('5556667777', R[0], '09:30', ['Chai']);
+  const r = importOrders(db, orders);
+  assert.equal(r.skipped, 0);
   await ensureWeather(db, getSettings(db), r.dates, fakeFetch());
   return db;
 }
@@ -60,38 +93,65 @@ test('phone normalization', () => {
   assert.equal(normalizePhone('12345'), null);
 });
 
-test('order dates are restaurant-local', () => {
-  assert.equal(orderLocalDate('2025-03-03 23:30'), '2025-03-03');
-  assert.equal(orderLocalDate('2025-03-03'), '2025-03-03');
-  assert.equal(orderLocalDate('nonsense'), null);
+test('order time parsing keeps the hour, or null when there is no time', () => {
+  assert.deepEqual(orderLocalTime('2025-03-03 08:10'), { date: '2025-03-03', hour: 8 });
+  assert.deepEqual(orderLocalTime('2025-03-03'), { date: '2025-03-03', hour: null });
+  assert.deepEqual(orderLocalTime('3/4/2025 2:22 PM'), { date: '2025-03-04', hour: 14 });
+  assert.equal(orderLocalTime('3/4/2025').hour, null);
+  assert.equal(orderLocalTime('nonsense'), null);
 });
 
-test('weather classification', () => {
-  assert.equal(classifyDay({ weather_code: 61, temp_max: 55, precip: 5 }, S), 'rainy');
-  assert.equal(classifyDay({ weather_code: 73, temp_max: 30, precip: 5 }, S), 'snowy');
-  assert.equal(classifyDay({ weather_code: 0, temp_max: 95, precip: 0 }, S), 'hot');
-  assert.equal(classifyDay({ weather_code: 3, temp_max: 40, precip: 0 }, S), 'cold');
-  assert.equal(classifyDay({ weather_code: 2, temp_max: 70, precip: 0 }, S), 'nice');
-  assert.equal(classifyDay({ weather_code: 3, temp_max: 70, precip: 6 }, S), 'rainy');
+test('weather: overnight rain does not make a rainy day; orders use the weather at their hour', () => {
+  assert.equal(classifyDayHours(hours(PATTERNS.overnightRain), S).condition, 'nice');
+  assert.equal(classifyDayHours(hours(PATTERNS.rainyMorning), S).condition, 'rainy');
+  assert.equal(classifyDayHours(hours(PATTERNS.hot), S).condition, 'hot');
+  assert.equal(classifyOrderHour(hours(PATTERNS.rainyMorning), 8, S), 'rainy');
+  assert.equal(classifyOrderHour(hours(PATTERNS.rainyMorning), 15, S), 'nice'); // rain had stopped by 3pm
+  assert.equal(classifyOrderHour(hours(PATTERNS.overnightRain), 9, S), 'nice');
 });
 
-test('rainy-day habit finds cappuccino for Ana, respects opt-in', async () => {
+test('habits: needs repeat orders, ignores add-ons, rejects items not linked to the weather', async () => {
   const db = await seeded();
-  const m = findHabitMatches(db, 'rainy');
-  const ana = m.find((x) => x.first_name === 'Ana');
-  assert.equal(ana.item.toLowerCase(), 'cappuccino');
-  assert.equal(ana.times, 2);
-  assert.ok(!m.some((x) => x.first_name === 'Ben'), 'Ben did not opt in');
-  assert.ok(m.some((x) => x.first_name === 'Cy'));
-  assert.equal(findHabitMatches(db, 'rainy', { minMatches: 2 }).length, 1);
+  const rainy = scoreHabits(db, 'rainy', { minMatches: 3, minLift: 1 });
+  const byName = (n) => rainy.find((m) => m.customer_id === db.prepare('SELECT id FROM customers WHERE first_name = ?').get(n).id);
+  assert.equal(byName('Ana').item, 'Cappuccino'); // not "Oat milk"
+  assert.ok(byName('Ana').lift > 1);
+  assert.equal(byName('Cy').lift, 1); // orders Mocha in all weather
+  assert.equal(byName('Di'), undefined); // only 1 rainy order
+  assert.equal(scoreHabits(db, 'rainy', { minMatches: 3, minLift: 1.5 }).some((m) => m.item === 'Mocha'), false);
+  assert.ok(ignoredMatcher('oat milk, bag')('Oat Milk'));
+  assert.ok(!ignoredMatcher('bag')('Bagel'));
 });
 
-test('imports never re-opt-in someone who opted out', async () => {
+test('habit matches only include customers with consent', async () => {
   const db = await seeded();
-  const ana = db.prepare("SELECT id FROM customers WHERE first_name='Ana'").get();
-  optOut(db, ana.id, 'sms');
-  importCustomers(db, [{ phone: '5551234567', sms_opt_in: 'yes' }]);
+  const rule = db.prepare("SELECT * FROM rules WHERE condition = 'rainy'").get();
+  const names = findHabitMatches(db, rule).map((m) => m.first_name).sort();
+  assert.deepEqual(names, ['Ana', 'Cy']); // Ben has no consent, Di has too few orders
+});
+
+test('consent: recorded with source, logged, and never re-granted by import after opt-out', async () => {
+  const db = await seeded();
+  const ana = db.prepare("SELECT * FROM customers WHERE first_name='Ana'").get();
+  assert.equal(ana.sms_consent_source, 'Paper form');
+  assert.ok(ana.sms_consent_at);
+  optOut(db, ana.id, 'sms', 'test');
+  importCustomers(db, [{ phone: '5551234567', sms_opt_in: 'yes', sms_consent_source: 'x' }]);
   assert.equal(db.prepare('SELECT sms_opt_in FROM customers WHERE id=?').get(ana.id).sms_opt_in, 0);
+  const log = db.prepare('SELECT action FROM consent_log WHERE customer_id=? AND channel=? ORDER BY id').all(ana.id, 'sms').map((r) => r.action);
+  assert.deepEqual(log, ['opt_in', 'opt_out']);
+});
+
+test('inbound text classification', () => {
+  assert.equal(classifyInbound('STOP'), 'stop');
+  assert.equal(classifyInbound(' stop. '), 'stop');
+  assert.equal(classifyInbound('Please stop texting me'), 'opt_out_phrase');
+  assert.equal(classifyInbound('wrong number'), 'opt_out_phrase');
+  assert.equal(classifyInbound('remove me from this list'), 'opt_out_phrase');
+  assert.equal(classifyInbound("Thanks! I'll stop by later"), 'other');
+  assert.equal(classifyInbound('who is this?'), 'other');
+  assert.equal(classifyInbound('HELP'), 'help');
+  assert.equal(classifyInbound('start'), 'start');
 });
 
 test('templates and SMS footer', () => {
@@ -100,62 +160,171 @@ test('templates and SMS footer', () => {
   assert.equal(withSmsFooter('Text STOP to quit'), 'Text STOP to quit');
 });
 
-test('automation sends rainy reminders once and honors cooldown', async () => {
+test('send window: nothing is sent outside sending hours', async () => {
   const db = await seeded();
-  setSetting(db, 'sms_interval_ms', '0');
+  const s = getSettings(db);
+  const late = new Date(); late.setHours(21, 30, 0, 0);
+  assert.equal(inSendWindow(s, late), false);
+  const r = enqueueCampaign(db, { name: 'b', kind: 'broadcast', channel: 'sms', recipients: [{ customer_id: 1 }], content: { sms_template: 'Hi' } });
+  assert.equal(r.queued, 1);
+  assert.equal(await processQueue(db, { cfg: LIVE, fetchImpl: fakeFetch(), now: () => late }), 0);
+  assert.equal(db.prepare("SELECT status FROM messages").get().status, 'queued');
+  assert.equal(await processQueue(db, { cfg: LIVE, fetchImpl: fakeFetch(), now: NOON }), 1);
+  assert.equal(db.prepare("SELECT status FROM messages").get().status, 'sent');
+});
+
+test('frequency limit applies across blasts and reminders; skipped messages say why', async () => {
+  const db = await seeded();
+  const content = { sms_template: 'Hi' };
+  enqueueCampaign(db, { name: 'a', kind: 'broadcast', channel: 'sms', recipients: [{ customer_id: 1 }, { customer_id: 2 }], content });
+  const second = enqueueCampaign(db, { name: 'b', kind: 'broadcast', channel: 'sms', recipients: [{ customer_id: 1 }], content });
+  assert.equal(second.queued, 0);
+  assert.equal(second.skipped.frequency_limit_day, 1);
+  const ben = db.prepare("SELECT skip_reason FROM messages WHERE customer_id = 2").get();
+  assert.equal(ben.skip_reason, 'no_consent');
+});
+
+test('automation: queued once per day, expires at end of window, cooldown respected', async () => {
+  const db = await seeded();
   const calls = [];
-  const cfg = { twilioSid: 'AC1', twilioToken: 'tok', twilioFrom: '+15550000000', publicUrl: 'http://x' };
-  const res = await runAutomations(db, { force: true, forecast: { condition: 'rainy' }, fetchImpl: fakeFetch(calls), cfg, wait: true });
-  assert.equal(res.campaigns[0].recipients, 2);
-  const msgs = db.prepare("SELECT * FROM messages ORDER BY id").all();
+  const res = await runAutomations(db, { force: true, forecast: { condition: 'rainy' }, fetchImpl: fakeFetch(calls) });
+  assert.equal(res.campaigns[0].queued, 2);
+  const again = await runAutomations(db, { force: true, forecast: { condition: 'rainy' }, fetchImpl: fakeFetch(calls) });
+  assert.equal(again.campaigns.length, 0, 'same rule, same day -> not queued twice');
+  await processQueue(db, { cfg: LIVE, fetchImpl: fakeFetch(calls), now: NOON });
+  const msgs = db.prepare("SELECT * FROM messages WHERE status = 'sent'").all();
   assert.equal(msgs.length, 2);
-  assert.match(msgs.find((m) => m.to_addr === '+15551234567').body, /cappuccino/i);
-  assert.ok(msgs.every((m) => m.status === 'sent'));
-  assert.equal(calls.filter((c) => c.url.includes('twilio')).length, 2);
+  assert.match(msgs.find((m) => m.to_addr === '+15551234567').body, /Cappuccino/);
+  assert.ok(msgs.every((m) => m.expires_at));
 
-  // Second run within cooldown sends nothing.
-  const again = await runAutomations(db, { force: true, forecast: { condition: 'rainy' }, fetchImpl: fakeFetch(calls), cfg, wait: true });
-  assert.equal(again.campaigns.length, 0);
+  const rule = db.prepare("SELECT * FROM rules WHERE condition = 'rainy'").get();
+  assert.equal(findHabitMatches(db, rule).length, 0, 'within cooldown');
 });
 
-test('dry run when no credentials', async () => {
+test('expired reminders are never sent late', async () => {
   const db = await seeded();
-  importCustomers(db, [{ email: 'ana@example.com', email_opt_in: 'yes' }]);
-  const id = await runCampaign(db, {
-    name: 't', kind: 'broadcast', channel: 'both', recipients: [{ customer_id: 1 }],
-    content: { sms_template: 'Hi {first_name}', email_subject: 'Hey', email_template: 'Body' },
-    settings: getSettings(db), cfg: { publicUrl: 'http://x' }, wait: true,
-  });
-  const c = db.prepare('SELECT * FROM campaigns WHERE id=?').get(id);
-  assert.equal(c.sent, 2);
-  const email = db.prepare("SELECT body FROM messages WHERE channel='email'").get();
-  assert.match(email.body, /Unsubscribe: http:\/\/x\/unsubscribe\?t=[a-f0-9]+/);
+  await runAutomations(db, { force: true, forecast: { condition: 'rainy' } });
+  const justBefore = new Date(NOON().getTime() - 60_000).toISOString().slice(0, 19).replace('T', ' ');
+  db.prepare('UPDATE messages SET expires_at = ?').run(justBefore);
+  assert.equal(await processQueue(db, { cfg: LIVE, fetchImpl: fakeFetch(), now: NOON }), 0);
+  assert.ok(db.prepare("SELECT status FROM messages").all().every((m) => m.status === 'expired'));
 });
 
-test('HTTP: auth, Twilio STOP webhook, order webhook', async () => {
+test('restart mid-send: message marked unknown and not resent', async () => {
   const db = await seeded();
-  const env = { ADMIN_PASSWORD: 'pw', WEBHOOK_SECRET: 'sec', TWILIO_AUTH_TOKEN: 'tok', PUBLIC_URL: 'http://test' };
+  enqueueCampaign(db, { name: 'b', kind: 'broadcast', channel: 'sms', recipients: [{ customer_id: 1 }], content: { sms_template: 'Hi' } });
+  db.exec("UPDATE messages SET status = 'sending'");
+  assert.equal(recoverInterrupted(db), 1);
+  assert.equal(await processQueue(db, { cfg: LIVE, fetchImpl: fakeFetch(), now: NOON }), 0);
+  assert.equal(db.prepare('SELECT status FROM messages').get().status, 'unknown');
+});
+
+test('delivery reports: delivered, landline, T-Mobile cap retry, unsubscribed recipient', async () => {
+  const db = await seeded();
+  importCustomers(db, [{ first_name: 'Ed', phone: '5559990000', sms_opt_in: 'yes', sms_consent_source: 'form' }]);
+  const ids = db.prepare('SELECT id FROM customers WHERE sms_opt_in = 1').all().map((r) => ({ customer_id: r.id }));
+  enqueueCampaign(db, { name: 'b', kind: 'broadcast', channel: 'sms', recipients: ids, content: { sms_template: 'Hi' } });
+  await processQueue(db, { cfg: LIVE, fetchImpl: fakeFetch(), now: NOON });
+  const sent = db.prepare("SELECT m.*, c.first_name FROM messages m JOIN customers c ON c.id = m.customer_id").all();
+  const by = (n) => sent.find((m) => m.first_name === n);
+
+  // Ed had replied STOP directly to Twilio -> 21610 -> opted out here too.
+  assert.equal(by('Ed').status, 'failed');
+  assert.equal(db.prepare("SELECT sms_opt_in FROM customers WHERE first_name='Ed'").get().sms_opt_in, 0);
+
+  handleTwilioStatus(db, { MessageSid: by('Ana').provider_id, MessageStatus: 'delivered' });
+  handleTwilioStatus(db, { MessageSid: by('Cy').provider_id, MessageStatus: 'undelivered', ErrorCode: '30006' });
+  handleTwilioStatus(db, { MessageSid: by('Di').provider_id, MessageStatus: 'undelivered', ErrorCode: '30023' });
+  const st = (n) => db.prepare("SELECT m.status, m.send_after FROM messages m JOIN customers c ON c.id=m.customer_id WHERE c.first_name=?").get(n);
+  assert.equal(st('Ana').status, 'delivered');
+  assert.equal(st('Cy').status, 'undelivered');
+  assert.equal(db.prepare("SELECT phone_invalid FROM customers WHERE first_name='Cy'").get().phone_invalid, 1);
+  assert.equal(st('Di').status, 'queued', 'blast hit T-Mobile cap -> retried tomorrow');
+  assert.ok(st('Di').send_after > db.prepare("SELECT datetime('now') t").get().t);
+});
+
+test('email events: bounce marks address invalid, spam report opts out', async () => {
+  const db = await seeded();
+  importCustomers(db, [{ first_name: 'Fi', email: 'fi@example.com', email_opt_in: 'yes', email_consent_source: 'form' }]);
+  handleSendgridEvents(db, [
+    { event: 'bounce', type: 'bounce', email: 'fi@example.com', reason: '550 no such user' },
+    { event: 'spamreport', email: 'ana@example.com' },
+  ]);
+  assert.equal(db.prepare("SELECT email_invalid FROM customers WHERE email='fi@example.com'").get().email_invalid, 1);
+  assert.equal(db.prepare("SELECT email_opt_in FROM customers WHERE email='ana@example.com'").get().email_opt_in, 0);
+});
+
+test('HTTP: auth + lockout, inbound opt-out reply, signed webhooks, one-click unsubscribe, settings validation', async () => {
+  const db = await seeded();
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const env = { ADMIN_PASSWORD: 'pw', WEBHOOK_SECRET: 'sec', TWILIO_AUTH_TOKEN: 'tok', PUBLIC_URL: 'http://test',
+    SENDGRID_WEBHOOK_PUBLIC_KEY: publicKey.export({ format: 'der', type: 'spki' }).toString('base64') };
   const app = createApp(db, { env, fetchImpl: fakeFetch() });
   const server = app.listen(0);
   const base = `http://127.0.0.1:${server.address().port}`;
+  const auth = { Authorization: 'Basic ' + Buffer.from('admin:pw').toString('base64'), 'Content-Type': 'application/json' };
   try {
     assert.equal((await fetch(base + '/api/stats')).status, 401);
-    const auth = { Authorization: 'Basic ' + Buffer.from('admin:pw').toString('base64') };
     assert.equal((await fetch(base + '/api/stats', { headers: auth })).status, 200);
 
-    const params = { From: '+15551234567', Body: 'stop' };
+    // Plain-language opt-out gets processed and confirmed.
+    const params = { From: '+15551234567', Body: 'please stop texting me' };
     const sig = twilioSignature('tok', 'http://test/api/webhooks/twilio', params);
     assert.equal((await fetch(base + '/api/webhooks/twilio', { method: 'POST', body: new URLSearchParams(params) })).status, 403);
-    const ok = await fetch(base + '/api/webhooks/twilio', { method: 'POST', body: new URLSearchParams(params), headers: { 'X-Twilio-Signature': sig } });
-    assert.equal(ok.status, 200);
+    const r = await fetch(base + '/api/webhooks/twilio', { method: 'POST', body: new URLSearchParams(params), headers: { 'X-Twilio-Signature': sig } });
+    assert.match(await r.text(), /<Message>.*unsubscribed/);
     assert.equal(db.prepare("SELECT sms_opt_in FROM customers WHERE phone='+15551234567'").get().sms_opt_in, 0);
 
-    const order = { order_id: 'W1', ordered_at: '2025-07-10 10:00', customer: { first_name: 'Dee', phone: '555-999-0000' }, items: [{ name: 'Iced Tea' }] };
-    assert.equal((await fetch(base + '/api/webhooks/order', { method: 'POST', body: JSON.stringify(order), headers: { 'Content-Type': 'application/json' } })).status, 401);
-    const r = await fetch(base + '/api/webhooks/order', { method: 'POST', body: JSON.stringify(order), headers: { 'Content-Type': 'application/json', 'X-Webhook-Secret': 'sec' } });
-    assert.equal((await r.json()).imported, 1);
-    assert.equal(db.prepare("SELECT condition FROM weather_days WHERE date='2025-07-10'").get().condition, 'hot');
+    // Unrecognized reply lands in the inbox, unhandled.
+    const p2 = { From: '+15554445555', Body: 'Are you open Sunday?' };
+    await fetch(base + '/api/webhooks/twilio', { method: 'POST', body: new URLSearchParams(p2), headers: { 'X-Twilio-Signature': twilioSignature('tok', 'http://test/api/webhooks/twilio', p2) } });
+    assert.equal((await (await fetch(base + '/api/stats', { headers: auth })).json()).inbox_unhandled, 1);
+
+    // SendGrid signed event webhook.
+    const body = JSON.stringify([{ event: 'spamreport', email: 'ana@example.com' }]);
+    const ts = '1700000000';
+    const goodSig = sign('sha256', Buffer.from(ts + body), privateKey).toString('base64');
+    const sg = (s) => fetch(base + '/api/webhooks/sendgrid', { method: 'POST', body,
+      headers: { 'Content-Type': 'application/json', 'X-Twilio-Email-Event-Webhook-Signature': s, 'X-Twilio-Email-Event-Webhook-Timestamp': ts } });
+    assert.equal((await sg('bad')).status, 403);
+    assert.equal((await sg(goodSig)).status, 200);
+    assert.equal(db.prepare("SELECT email_opt_in FROM customers WHERE email='ana@example.com'").get().email_opt_in, 0);
+
+    // RFC 8058 one-click unsubscribe.
+    importCustomers(db, [{ first_name: 'Gil', email: 'gil@example.com', email_opt_in: 'yes', email_consent_source: 'form' }]);
+    const tok = db.prepare("SELECT unsubscribe_token t FROM customers WHERE email='gil@example.com'").get().t;
+    const u = await fetch(`${base}/unsubscribe?t=${tok}`, { method: 'POST', body: new URLSearchParams({ 'List-Unsubscribe': 'One-Click' }) });
+    assert.equal(u.status, 200);
+    assert.equal(db.prepare("SELECT email_opt_in FROM customers WHERE email='gil@example.com'").get().email_opt_in, 0);
+
+    // Order webhook tags weather by hour.
+    const today3 = daysAgo(3);
+    const order = { order_id: 'W1', ordered_at: `${today3} 08:30`, customer: { phone: '555-999-1111' }, items: [{ name: 'Tea' }] };
+    const ow = await fetch(base + '/api/webhooks/order', { method: 'POST', body: JSON.stringify(order), headers: { 'Content-Type': 'application/json', 'X-Webhook-Secret': 'sec' } });
+    assert.equal((await ow.json()).imported, 1);
+    assert.equal(db.prepare("SELECT weather FROM orders WHERE external_id='W1'").get().weather, 'rainy');
+
+    // Settings: no sends allowed past 9 PM; opt-in requires a consent source.
+    const bad = await fetch(base + '/api/settings', { method: 'PUT', headers: auth, body: JSON.stringify({ send_window_end: '22:00' }) });
+    assert.equal(bad.status, 400);
+    const noSource = await fetch(base + '/api/import/customers', { method: 'POST', headers: auth,
+      body: JSON.stringify({ rows: [{ phone: '5550001111' }], defaults: { sms_opt_in: true } }) });
+    assert.equal(noSource.status, 400);
+    const csv = await (await fetch(base + '/api/consent-log.csv', { headers: auth })).text();
+    assert.match(csv, /opt_out,Asked to stop in a text reply/);
+
+    // Brute-force lockout.
+    const wrong = { Authorization: 'Basic ' + Buffer.from('admin:nope').toString('base64') };
+    for (let i = 0; i < 10; i++) await fetch(base + '/api/stats', { headers: wrong });
+    assert.equal((await fetch(base + '/api/stats', { headers: auth })).status, 429);
   } finally {
     server.close();
   }
+});
+
+test('test runs do not use up frequency limits until really sent', async () => {
+  const db = await seeded();
+  await runAutomations(db, { force: true, test: true, forecast: { condition: 'rainy' } });
+  const r = enqueueCampaign(db, { name: 'b', kind: 'broadcast', channel: 'sms', recipients: [{ customer_id: 1 }], content: { sms_template: 'Hi' } });
+  assert.equal(r.queued, 1);
 });

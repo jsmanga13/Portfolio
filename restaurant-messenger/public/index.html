@@ -58,6 +58,11 @@
   .weather { display: flex; gap: 14px; align-items: center; }
   .weather .icon { font-size: 34px; }
   .warnbox { border-left: 3px solid var(--warn); padding: 8px 12px; background: var(--chip); border-radius: 6px; font-size: 14px; margin-bottom: 12px; }
+  .warnbox.bad { border-left-color: var(--bad); }
+  .badge { display: inline-block; min-width: 18px; padding: 0 6px; margin-left: 4px; border-radius: 99px; background: var(--bad); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+  .consent { display: grid; gap: 8px; grid-template-columns: 1fr 1fr; margin: 6px 0 4px 24px; }
+  @media (max-width: 560px) { .consent { grid-template-columns: 1fr; margin-left: 0; } }
+  a { color: var(--accent); }
 </style>
 </head>
 <body>
@@ -65,9 +70,11 @@
   <h1 id="title">Restaurant Messenger</h1>
   <span class="mode" id="smsMode">Texts: …</span>
   <span class="mode" id="emailMode">Email: …</span>
+  <span class="mode" id="windowMode"></span>
 </header>
 <nav id="tabs">
   <button data-tab="overview" class="active">Overview</button>
+  <button data-tab="inbox">Inbox<span id="inboxBadge"></span></button>
   <button data-tab="customers">Customers</button>
   <button data-tab="import">Import</button>
   <button data-tab="broadcast">Send a blast</button>
@@ -79,16 +86,26 @@
 
 <!-- OVERVIEW -->
 <section id="overview" class="active">
-  <div id="dryRunWarn"></div>
+  <div id="alerts"></div>
   <div class="grid" id="stats"></div>
   <div class="card" style="margin-top:16px">
-    <h2>Today's weather</h2>
+    <h2>Today's weather (business hours)</h2>
     <div id="todayWeather" class="note">Loading…</div>
+    <p class="note" id="lastAuto"></p>
   </div>
   <div class="card">
     <h2>Orders by weather</h2>
-    <p class="sub">How many of your recorded orders happened on each kind of day.</p>
+    <p class="sub">The weather around the time each order was placed.</p>
     <div id="weatherBreakdown"></div>
+  </div>
+</section>
+
+<!-- INBOX -->
+<section id="inbox">
+  <div class="card">
+    <h2>Text replies</h2>
+    <p class="sub">Opt-outs (STOP, "stop texting me", "wrong number"…) are handled automatically. Anything else waits here for you. If a reply sounds like they want to stop, click <b>Opt out</b>.</p>
+    <div class="table-wrap"><table id="inboxTable"></table></div>
   </div>
 </section>
 
@@ -108,17 +125,26 @@
 <section id="import">
   <div class="card">
     <h2>1. Import customers</h2>
-    <p class="sub">A CSV with columns like Name / First name, Last name, Phone, Email, and optionally SMS opt-in and Email opt-in.</p>
+    <p class="sub">A CSV with Name / First name, Last name, Phone, Email. Optional: SMS opt-in, Email opt-in, and consent date / source columns.</p>
     <input type="file" id="custFile" accept=".csv,text/csv">
     <div id="custMap"></div>
-    <label class="check"><input type="checkbox" id="defSms"> Every customer in this file agreed in writing to receive marketing <b>texts</b> (used when the file has no opt-in column)</label>
-    <label class="check"><input type="checkbox" id="defEmail"> Every customer in this file agreed to receive marketing <b>emails</b> (used when the file has no opt-in column)</label>
+    <p class="note" style="margin-top:14px">If the file has no opt-in column, use these to say everyone in the file agreed, and <b>how</b>. This is saved as your proof of consent.</p>
+    <label class="check"><input type="checkbox" id="defSms"> Everyone in this file agreed in writing to marketing <b>texts</b></label>
+    <div class="consent" id="defSmsBox" style="display:none">
+      <div><label>How they agreed</label><input id="defSmsSource" placeholder="e.g. Paper sign-up form at register, 2024"></div>
+      <div><label>When (optional)</label><input id="defSmsAt" type="date"></div>
+    </div>
+    <label class="check"><input type="checkbox" id="defEmail"> Everyone in this file agreed to marketing <b>emails</b></label>
+    <div class="consent" id="defEmailBox" style="display:none">
+      <div><label>How they agreed</label><input id="defEmailSource" placeholder="e.g. Loyalty sign-up, email box checked"></div>
+      <div><label>When (optional)</label><input id="defEmailAt" type="date"></div>
+    </div>
     <div class="actions"><button class="btn primary" id="custImportBtn" disabled>Import customers</button></div>
     <div class="msg" id="custImportMsg"></div>
   </div>
   <div class="card">
     <h2>2. Import order history</h2>
-    <p class="sub">A sales or item report from your POS. Needs a date/time, the customer's phone or email, and the item name. One row per item is fine; rows with the same order ID are grouped. Weather for each day is looked up automatically.</p>
+    <p class="sub">A sales or item report from your POS. Needs a date (ideally with the time), the customer's phone or email, and the item name. One row per item is fine; rows with the same order ID are grouped. Weather is looked up for the hour of each order.</p>
     <input type="file" id="orderFile" accept=".csv,text/csv">
     <div id="orderMap"></div>
     <div class="actions"><button class="btn primary" id="orderImportBtn" disabled>Import orders</button></div>
@@ -135,7 +161,7 @@
 <section id="broadcast">
   <div class="card">
     <h2>Send a blast</h2>
-    <p class="sub">Only customers who opted in are messaged. Use {first_name} and {restaurant} to personalize.</p>
+    <p class="sub">Only customers who opted in are messaged, and nobody goes over the frequency limits in Settings. Use {first_name} and {restaurant} to personalize.</p>
     <label>Campaign name</label><input id="bName" placeholder="e.g. Holiday menu launch">
     <label>Send by</label>
     <select id="bChannel"><option value="sms">Text message</option><option value="email">Email</option><option value="both">Text + email</option></select>
@@ -144,7 +170,8 @@
       <div><label>Only people who haven't visited in … days</label><input id="bNotVisited" type="number" min="0" placeholder="any"></div>
       <div><label>Only people who have ordered</label><input id="bItem" placeholder="any item, e.g. latte"></div>
     </div>
-    <div id="bSmsBox"><label>Text message</label><textarea id="bSms" maxlength="1000">Hi {first_name}! </textarea><div class="smscount" id="bSmsCount"></div></div>
+    <div id="bSmsBox"><label>Text message</label><textarea id="bSms" maxlength="1000">{restaurant}: Hi {first_name}! </textarea><div class="smscount" id="bSmsCount"></div>
+      <p class="note">Start texts with your restaurant name so people know who it's from. Avoid link shorteners like bit.ly (carriers filter them).</p></div>
     <div id="bEmailBox" style="display:none">
       <label>Email subject</label><input id="bSubject">
       <label>Email body</label><textarea id="bEmail" style="min-height:140px">Hi {first_name},
@@ -163,14 +190,14 @@
 <section id="rules">
   <div class="card">
     <h2>Weather reminders</h2>
-    <p class="sub">Every morning at your send time, the app checks the forecast. If it matches a reminder below, it messages each customer who ordered something on that kind of day before, naming their usual item with {item}. Example: ordered a cappuccino on a rainy day → on the next rainy day gets "your usual cappuccino".</p>
+    <p class="sub">Each morning the app checks the forecast for your business hours. If it matches a reminder below, it texts/emails customers who have a habit for that weather, naming their usual item with {item}. A habit means: they ordered the item in that weather at least the minimum number of times, and pick it at least as often in that weather as normal ("lift" 1.0 = same as usual, 1.5 = 50% more often).</p>
     <div id="autoStatus" class="warnbox"></div>
     <div id="ruleList"></div>
     <div class="actions"><button class="btn" id="addRule">Add reminder</button></div>
   </div>
   <div class="card">
     <h2>Test run</h2>
-    <p class="sub">Pretend today's weather is: <select id="simCond" style="width:auto;display:inline-block"></select> and run the reminders now. In dry-run mode nothing is really sent - check History to see the messages.</p>
+    <p class="sub">Pretend today's weather is <select id="simCond" style="width:auto;display:inline-block"></select> and queue the enabled reminders now. In dry-run mode nothing is really sent - check History. <b>If Twilio/SendGrid are connected, these are real messages.</b></p>
     <div class="actions" style="margin-top:0"><button class="btn" id="simRun">Run now</button></div>
     <div class="msg" id="simMsg"></div>
   </div>
@@ -179,7 +206,9 @@
 <!-- HISTORY -->
 <section id="history">
   <div class="card"><h2>Campaigns</h2><div class="table-wrap"><table id="campTable"></table></div></div>
-  <div class="card"><h2>Recent messages</h2><div class="table-wrap"><table id="msgTable"></table></div></div>
+  <div class="card"><h2>Recent messages</h2>
+    <select id="msgFilter" style="width:auto"><option value="">All</option><option>queued</option><option>sent</option><option>delivered</option><option>undelivered</option><option>failed</option><option>skipped</option><option>expired</option><option>unknown</option><option value="dry_run">dry run</option></select>
+    <div class="table-wrap"><table id="msgTable"></table></div></div>
 </section>
 
 <!-- SETTINGS -->
@@ -190,7 +219,7 @@
       <div><label>Name (used as {restaurant})</label><input id="s_restaurant_name"></div>
       <div><label>Mailing address (required in marketing emails)</label><input id="s_business_address"></div>
     </div>
-    <h2 style="margin-top:20px">Location for weather</h2>
+    <h2 style="margin-top:20px">Location & weather</h2>
     <div class="row">
       <div><label>Latitude</label><input id="s_latitude"></div>
       <div><label>Longitude</label><input id="s_longitude"></div>
@@ -198,17 +227,38 @@
     </div>
     <p class="note">Find these by right-clicking your restaurant in Google Maps.</p>
     <div class="row">
-      <div><label>"Hot day" is at or above</label><input id="s_hot_threshold" type="number"></div>
-      <div><label>"Cold day" is at or below</label><input id="s_cold_threshold" type="number"></div>
+      <div><label>"Hot day" high at or above</label><input id="s_hot_threshold" type="number"></div>
+      <div><label>"Cold day" high at or below</label><input id="s_cold_threshold" type="number"></div>
+      <div><label>Open (hour, 0-23)</label><input id="s_business_open_hour" type="number" min="0" max="23"></div>
+      <div><label>Close (hour, 1-24)</label><input id="s_business_close_hour" type="number" min="1" max="24"></div>
     </div>
-    <h2 style="margin-top:20px">Automation</h2>
-    <label class="check"><input type="checkbox" id="s_automations_enabled"> Send weather reminders automatically every day</label>
+    <p class="note">The day's weather is judged on your open hours, so rain overnight doesn't count.</p>
+
+    <h2 style="margin-top:20px">Sending rules</h2>
     <div class="row">
-      <div><label>Send time (before 8 PM)</label><input id="s_send_time" type="time"></div>
-      <div><label>Max one reminder per customer every … days</label><input id="s_cooldown_days" type="number" min="0"></div>
+      <div><label>Send no messages before</label><input id="s_send_window_start" type="time"></div>
+      <div><label>…or after</label><input id="s_send_window_end" type="time"></div>
+      <div><label>Max messages per customer per day</label><input id="s_max_per_day" type="number" min="0"></div>
+      <div><label>…per 7 days</label><input id="s_max_per_week" type="number" min="0"></div>
     </div>
+    <p class="note">Federal rules allow 8 AM-9 PM. Some states are stricter (e.g. Florida: 8 AM-8 PM and at most 3 messages in 24 hours). Messages created outside these hours wait until they open. Limits count texts and emails separately.</p>
+
+    <h2 style="margin-top:20px">Weather reminders</h2>
+    <label class="check"><input type="checkbox" id="s_automations_enabled"> Queue weather reminders automatically every day</label>
+    <div class="row">
+      <div><label>Daily reminder time</label><input id="s_send_time" type="time"></div>
+      <div><label>At most one reminder per customer every … days</label><input id="s_cooldown_days" type="number" min="0"></div>
+      <div><label>Recent orders count more (half-life, days)</label><input id="s_half_life_days" type="number" min="1"></div>
+    </div>
+    <label>Not real items - ignore when finding habits (comma-separated)</label><input id="s_ignored_items">
+
     <div class="actions"><button class="btn primary" id="saveSettings">Save</button><button class="btn" id="backfill">Look up missing weather</button></div>
     <div class="msg" id="settingsMsg"></div>
+  </div>
+  <div class="card">
+    <h2>Records</h2>
+    <p class="sub">Every opt-in and opt-out with date and source. Download it if a customer or carrier ever questions consent. The database is also backed up daily (last 14 days kept in <code>data/backups</code>).</p>
+    <a class="btn" href="/api/consent-log.csv">Download consent log (CSV)</a>
   </div>
 </section>
 </main>
@@ -220,6 +270,10 @@ const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const ICON = { rainy: '🌧️', snowy: '❄️', hot: '☀️', cold: '🥶', nice: '🌤️' };
 const CONDS = ['rainy', 'snowy', 'hot', 'cold', 'nice'];
+const REASONS = { no_consent: 'no consent', opted_out: 'opted out', no_phone: 'no phone', no_email: 'no email', phone_invalid: 'bad number',
+  email_invalid: 'bad email', frequency_limit_day: 'daily limit', frequency_limit_week: 'weekly limit', cancelled: 'cancelled', customer_deleted: 'deleted' };
+const ERR = { '30023': 'T-Mobile daily limit', '30007': 'blocked by carrier as spam', '30006': 'landline / unreachable', '30005': 'unknown number',
+  '30003': 'phone off / unreachable', '21610': 'had replied STOP', '21614': 'not a mobile number', '21211': 'invalid number' };
 
 async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
@@ -229,6 +283,7 @@ async function api(path, opts = {}) {
   return data;
 }
 function setMsg(el, text, kind) { el.textContent = text; el.className = 'msg ' + (kind || ''); }
+const reasonText = (obj) => Object.entries(obj || {}).map(([k, v]) => `${v} ${REASONS[k] || k}`).join(', ');
 
 // ---------- Tabs ----------
 const loaders = {};
@@ -241,7 +296,7 @@ $('#tabs').addEventListener('click', (e) => {
 
 // ---------- Overview ----------
 let settings = {};
-loaders.overview = async () => {
+async function refreshHeader() {
   const s = await api('/api/stats');
   settings = s.settings;
   $('#title').textContent = `${settings.restaurant_name} · Messenger`;
@@ -249,11 +304,24 @@ loaders.overview = async () => {
   $('#smsMode').className = 'mode' + (s.sms_live ? ' live' : '');
   $('#emailMode').textContent = s.email_live ? 'Email: LIVE' : 'Email: dry run';
   $('#emailMode').className = 'mode' + (s.email_live ? ' live' : '');
-  $('#dryRunWarn').innerHTML = (!s.sms_live || !s.email_live)
-    ? `<div class="warnbox">Dry-run mode: messages are logged in History but not actually sent. Add Twilio / SendGrid keys to <code>.env</code> to go live.</div>` : '';
+  $('#windowMode').textContent = s.in_send_window ? `Sending hours (until ${settings.send_window_end})` : `Outside sending hours (opens ${settings.send_window_start})`;
+  $('#inboxBadge').innerHTML = s.inbox_unhandled ? `<span class="badge">${s.inbox_unhandled}</span>` : '';
+  return s;
+}
+loaders.overview = async () => {
+  const s = await refreshHeader();
+  const alerts = [];
+  if (!s.sms_live || !s.email_live) alerts.push(['', 'Dry-run mode: messages are logged in History but not actually sent. Add Twilio / SendGrid keys to <code>.env</code> to go live.']);
+  if (s.inbox_unhandled) alerts.push(['', `${s.inbox_unhandled} text repl${s.inbox_unhandled === 1 ? 'y needs' : 'ies need'} a look in the Inbox.`]);
+  if (s.warnings.tmobile_cap_7d) alerts.push(['bad', `${s.warnings.tmobile_cap_7d} texts hit T-Mobile's daily limit this week (blasts retry the next day). Ask Twilio about secondary vetting to raise the limit.`]);
+  if (s.warnings.carrier_filtered_7d) alerts.push(['bad', `${s.warnings.carrier_filtered_7d} texts were blocked by carriers as spam this week. Check your wording and links, and your 10DLC registration.`]);
+  if (s.warnings.unknown) alerts.push(['', `${s.warnings.unknown} messages were being sent when the server stopped - they may or may not have gone out, and were not resent.`]);
+  if (s.warnings.spam_reports_30d) alerts.push(['bad', `${s.warnings.spam_reports_30d} people marked your email as spam in the last 30 days.`]);
+  if (s.last_auto && !s.last_auto.ok) alerts.push(['bad', `Today's weather reminders failed: ${esc(s.last_auto.error)}`]);
+  $('#alerts').innerHTML = alerts.map(([k, t]) => `<div class="warnbox ${k}">${t}</div>`).join('');
   const stat = (n, label) => `<div class="stat"><b>${Number(n).toLocaleString()}</b><span>${label}</span></div>`;
-  $('#stats').innerHTML = stat(s.customers, 'customers') + stat(s.sms_opted_in, 'can be texted') +
-    stat(s.email_opted_in, 'can be emailed') + stat(s.orders, 'orders recorded') + stat(s.messages_30d, 'messages, last 30 days');
+  $('#stats').innerHTML = stat(s.customers, 'customers') + stat(s.sms_opted_in, 'can be texted') + stat(s.email_opted_in, 'can be emailed') +
+    stat(s.orders, 'orders recorded') + stat(s.messages_30d, 'messages, last 30 days') + stat(s.queued, 'waiting to send');
   const total = s.weather_breakdown.reduce((a, r) => a + r.n, 0) || 1;
   $('#weatherBreakdown').innerHTML = s.weather_breakdown.length ? s.weather_breakdown.map((r) =>
     `<div style="display:flex;align-items:center;gap:10px;margin:6px 0"><span style="width:90px">${ICON[r.condition]} ${r.condition}</span>
@@ -261,20 +329,43 @@ loaders.overview = async () => {
      <span class="note" style="width:60px;text-align:right">${r.n}</span></div>`).join('') +
     (s.orders_missing_weather ? `<p class="note">${s.orders_missing_weather} orders don't have weather yet - use Settings → Look up missing weather.</p>` : '')
     : '<p class="note">No orders yet. Import your order history to start finding habits.</p>';
+  const la = s.last_auto;
+  $('#lastAuto').innerHTML = la ? (la.ok ? `Last reminder run: ${new Date(la.at).toLocaleString()} - ${la.weather.condition}, ${la.campaigns.reduce((a, c) => a + c.queued, 0)} queued.` : '')
+    : (settings.automations_enabled === '1' ? `Reminders run daily at ${esc(settings.send_time)}.` : 'Automatic reminders are off (Settings).');
   api('/api/weather/today').then((w) => {
     $('#todayWeather').innerHTML = `<div class="weather"><span class="icon">${ICON[w.condition]}</span><div><b style="text-transform:capitalize">${w.condition}</b><br>
-      <span class="note">High ${Math.round(w.temp_max)}°, ${w.precip} mm precipitation</span></div></div>`;
+      <span class="note">High ${Math.round(w.temp_max)}°, ${Number(w.precip).toFixed(1)} mm rain during open hours</span></div></div>`;
   }).catch((e) => { $('#todayWeather').textContent = 'Could not load forecast: ' + e.message; });
 };
+
+// ---------- Inbox ----------
+loaders.inbox = async () => {
+  const rows = await api('/api/inbox');
+  const cls = { stop: 'STOP', start: 'START', help: 'HELP', opt_out_phrase: 'asked to stop', other: 'needs a look' };
+  $('#inboxTable').innerHTML = '<tr><th>When</th><th>From</th><th>Message</th><th>Type</th><th></th></tr>' +
+    rows.map((m) => `<tr data-id="${m.id}"><td>${esc(m.created_at)}</td><td>${m.first_name ? esc(m.first_name + ' ' + (m.last_name || '')) + '<br>' : ''}<span class="note">${esc(m.from_addr)}</span></td>
+      <td>${esc(m.body)}</td><td><span class="pill ${m.classification === 'other' ? 'warn' : ''}">${cls[m.classification]}</span>${m.action_taken ? `<br><span class="note">${esc(m.action_taken.replace(/_/g, ' '))}</span>` : ''}</td>
+      <td style="white-space:nowrap">${m.handled ? '<span class="note">done</span>' : `<button class="btn" data-act="done">Mark done</button>`}
+      ${m.customer_id && m.sms_opt_in ? ` <button class="btn danger" data-act="optout">Opt out</button>` : ''}</td></tr>`).join('') +
+    (rows.length ? '' : '<tr><td colspan="5" class="note">No replies yet. Point your Twilio number\'s incoming-message webhook at /api/webhooks/twilio.</td></tr>');
+  refreshHeader();
+};
+$('#inboxTable').addEventListener('click', async (e) => {
+  const act = e.target.dataset.act; if (!act) return;
+  const id = e.target.closest('tr').dataset.id;
+  if (act === 'done') await api(`/api/inbox/${id}`, { method: 'PATCH', body: { handled: true } });
+  if (act === 'optout' && confirm('Stop all marketing texts to this customer?')) await api(`/api/inbox/${id}/opt-out`, { method: 'POST' });
+  loaders.inbox();
+});
 
 // ---------- Customers ----------
 let custPage = 0, searchTimer;
 loaders.customers = async () => {
   const rows = await api(`/api/customers?q=${encodeURIComponent($('#custSearch').value)}&page=${custPage}`);
-  const yes = (v) => v ? '<span class="pill ok">yes</span>' : '<span class="pill">no</span>';
+  const st = (on, out, bad) => bad ? '<span class="pill bad">bad</span>' : on ? '<span class="pill ok">yes</span>' : out ? '<span class="pill bad">opted out</span>' : '<span class="pill">no</span>';
   $('#custTable').innerHTML = `<tr><th>Name</th><th>Phone</th><th>Email</th><th>Texts</th><th>Emails</th><th>Visits</th><th>Last visit</th></tr>` +
     rows.map((c) => `<tr class="click" data-id="${c.id}"><td>${esc(c.first_name)} ${esc(c.last_name)}</td><td>${esc(c.phone)}</td><td>${esc(c.email)}</td>
-      <td>${yes(c.sms_opt_in)}</td><td>${yes(c.email_opt_in)}</td><td>${c.visits}</td><td>${esc(c.last_visit) || '-'}</td></tr>`).join('') +
+      <td>${st(c.sms_opt_in, c.sms_opt_out_at, c.phone_invalid)}</td><td>${st(c.email_opt_in, c.email_opt_out_at, c.email_invalid)}</td><td>${c.visits}</td><td>${esc(c.last_visit) || '-'}</td></tr>`).join('') +
     (rows.length ? '' : '<tr><td colspan="7" class="note">No customers found.</td></tr>');
   $('#custPrev').disabled = custPage === 0; $('#custNext').disabled = rows.length < 50;
 };
@@ -286,27 +377,41 @@ $('#custTable').addEventListener('click', (e) => { const tr = e.target.closest('
 async function openCustomer(id) {
   const d = await api('/api/customers/' + id);
   const c = d.customer;
+  const consentLine = (ch, label) => {
+    const on = c[`${ch}_opt_in`], out = c[`${ch}_opt_out_at`], bad = c[ch === 'sms' ? 'phone_invalid' : 'email_invalid'];
+    return `<label class="check"><input type="checkbox" id="c_${ch}" ${on ? 'checked' : ''}> ${label}
+      ${on ? `<span class="note">- ${esc(c[`${ch}_consent_source`] || 'source unknown')}, ${esc(c[`${ch}_consent_at`] || '')}</span>` : ''}
+      ${out ? `<span class="pill bad">opted out ${esc(out)}</span>` : ''}${bad ? `<span class="pill bad">${ch === 'sms' ? 'number' : 'address'} doesn't work</span>` : ''}</label>`;
+  };
   const dlg = $('#custDialog');
   dlg.innerHTML = `<h2 style="margin-top:0">${esc(c.first_name)} ${esc(c.last_name)}</h2>
     <p class="note">${esc(c.phone || 'no phone')} · ${esc(c.email || 'no email')}</p>
-    <label class="check"><input type="checkbox" id="cSms" ${c.sms_opt_in ? 'checked' : ''}> Agreed to marketing texts ${c.sms_opt_out_at ? `<span class="pill bad">opted out ${esc(c.sms_opt_out_at)}</span>` : ''}</label>
-    <label class="check"><input type="checkbox" id="cEmail" ${c.email_opt_in ? 'checked' : ''}> Agreed to marketing emails ${c.email_opt_out_at ? `<span class="pill bad">unsubscribed ${esc(c.email_opt_out_at)}</span>` : ''}</label>
+    ${consentLine('sms', 'Agreed to marketing texts')}${consentLine('email', 'Agreed to marketing emails')}
     <h3>Habits</h3>
     ${d.habits.length ? '<table><tr><th>Weather</th><th>Item</th><th>Times</th></tr>' + d.habits.map((h) => `<tr><td>${ICON[h.condition]} ${h.condition}</td><td>${esc(h.item)}</td><td>${h.times}</td></tr>`).join('') + '</table>' : '<p class="note">No orders with weather yet.</p>'}
     <h3>Recent orders</h3>
-    ${d.orders.length ? '<table><tr><th>Date</th><th>Weather</th><th>Items</th></tr>' + d.orders.map((o) => `<tr><td>${esc(o.date)}</td><td>${o.condition ? ICON[o.condition] + ' ' + o.condition : '-'}</td><td>${esc(o.items)}</td></tr>`).join('') + '</table>' : '<p class="note">None.</p>'}
+    ${d.orders.length ? '<table><tr><th>Date</th><th>Weather</th><th>Items</th></tr>' + d.orders.map((o) => `<tr><td>${esc(o.date)}${o.hour != null ? ` ${o.hour}:00` : ''}</td><td>${o.condition ? ICON[o.condition] + ' ' + o.condition : '-'}</td><td>${esc(o.items)}</td></tr>`).join('') + '</table>' : '<p class="note">None.</p>'}
     <h3>Messages</h3>
-    ${d.messages.length ? '<table><tr><th>When</th><th>Via</th><th>Message</th><th>Status</th></tr>' + d.messages.map((m) => `<tr><td>${esc(m.created_at)}</td><td>${m.channel}</td><td>${esc(m.body).slice(0, 160)}</td><td>${m.status}</td></tr>`).join('') + '</table>' : '<p class="note">None.</p>'}
-    <div class="actions"><button class="btn primary" id="cSave">Save</button><button class="btn" id="cClose">Close</button><button class="btn danger" id="cDel">Delete customer</button></div>`;
+    ${d.messages.length ? '<table><tr><th>When</th><th>Via</th><th>Message</th><th>Status</th></tr>' + d.messages.map((m) => `<tr><td>${esc(m.created_at)}</td><td>${m.channel}</td><td>${esc(m.body).slice(0, 160)}</td><td>${m.status}${m.skip_reason ? ` (${REASONS[m.skip_reason] || m.skip_reason})` : ''}</td></tr>`).join('') + '</table>' : '<p class="note">None.</p>'}
+    <h3>Consent history</h3>
+    ${d.consent.length ? '<table><tr><th>When (UTC)</th><th>Channel</th><th>Change</th><th>How</th></tr>' + d.consent.map((l) => `<tr><td>${esc(l.created_at)}</td><td>${l.channel}</td><td>${l.action.replace('_', ' ')}</td><td>${esc(l.source)}${l.detail ? `<br><span class="note">${esc(l.detail)}</span>` : ''}</td></tr>`).join('') + '</table>' : '<p class="note">None recorded.</p>'}
+    <div class="actions"><button class="btn primary" id="cSave">Save</button><button class="btn" id="cClose">Close</button><button class="btn danger" id="cDel">Delete customer</button></div><div class="msg" id="cMsg"></div>`;
   dlg.showModal();
   $('#cClose').onclick = () => dlg.close();
   $('#cSave').onclick = async () => {
-    if ($('#cSms').checked && !c.sms_opt_in && !confirm('Only check this if the customer gave you written permission to text them. Continue?')) return;
-    await api('/api/customers/' + id, { method: 'PATCH', body: { sms_opt_in: $('#cSms').checked, email_opt_in: $('#cEmail').checked } });
-    dlg.close(); loaders.customers();
+    const body = { sms_opt_in: $('#c_sms').checked, email_opt_in: $('#c_email').checked };
+    for (const ch of ['sms', 'email']) {
+      if (body[`${ch}_opt_in`] && !c[`${ch}_opt_in`]) {
+        const src = prompt(`How did this customer agree to marketing ${ch === 'sms' ? 'texts' : 'emails'}? (e.g. "Signed paper form 12/1")`);
+        if (!src) return;
+        body[`${ch}_consent_source`] = src;
+      }
+    }
+    try { await api('/api/customers/' + id, { method: 'PATCH', body }); dlg.close(); loaders.customers(); }
+    catch (e) { setMsg($('#cMsg'), e.message, 'err'); }
   };
   $('#cDel').onclick = async () => {
-    if (!confirm('Delete this customer and their order history?')) return;
+    if (!confirm('Delete this customer and their order history? Their consent history is kept.')) return;
     await api('/api/customers/' + id, { method: 'DELETE' }); dlg.close(); loaders.customers();
   };
 }
@@ -317,13 +422,16 @@ $('#addCustBtn').onclick = () => {
     <div class="row"><div><label>Phone</label><input id="nPhone"></div><div><label>Email</label><input id="nEmail"></div></div>
     <label class="check"><input type="checkbox" id="nSms"> Agreed in writing to marketing texts</label>
     <label class="check"><input type="checkbox" id="nEm"> Agreed to marketing emails</label>
+    <label>How they agreed (required if a box is checked)</label><input id="nSource" placeholder="e.g. Signed paper form at register">
     <div class="actions"><button class="btn primary" id="nSave">Add</button><button class="btn" id="nClose">Cancel</button></div><div class="msg" id="nMsg"></div>`;
   dlg.showModal();
   $('#nClose').onclick = () => dlg.close();
   $('#nSave').onclick = async () => {
+    const src = $('#nSource').value.trim();
     try {
       await api('/api/customers', { method: 'POST', body: { first_name: $('#nFirst').value, last_name: $('#nLast').value, phone: $('#nPhone').value,
-        email: $('#nEmail').value, sms_opt_in: $('#nSms').checked, email_opt_in: $('#nEm').checked } });
+        email: $('#nEmail').value, sms_opt_in: $('#nSms').checked, email_opt_in: $('#nEm').checked,
+        sms_consent_source: $('#nSms').checked ? src : '', email_consent_source: $('#nEm').checked ? src : '' } });
       dlg.close(); loaders.customers();
     } catch (e) { setMsg($('#nMsg'), e.message, 'err'); }
   };
@@ -354,10 +462,7 @@ function parseCsv(text) {
 const norm = (h) => h.toLowerCase().replace(/[^a-z0-9#]+/g, ' ').trim();
 function detect(headers, aliases) {
   const map = {};
-  for (const [field, names] of Object.entries(aliases)) {
-    const idx = headers.findIndex((h) => names.includes(norm(h)));
-    map[field] = idx;
-  }
+  for (const [field, names] of Object.entries(aliases)) map[field] = headers.findIndex((h) => names.includes(norm(h)));
   return map;
 }
 function mappingUi(container, headers, aliases, labels, map) {
@@ -375,10 +480,17 @@ const CUST_ALIASES = {
   phone: ['phone', 'phone number', 'mobile', 'cell', 'cell phone', 'telephone', 'customer phone', 'mobile number'],
   email: ['email', 'e mail', 'email address', 'customer email'],
   sms_opt_in: ['sms opt in', 'text opt in', 'sms consent', 'accepts sms', 'marketing sms', 'sms marketing', 'sms'],
+  sms_consent_at: ['sms consent date', 'sms opt in date', 'text consent date', 'sms consent at'],
+  sms_consent_source: ['sms consent source', 'sms source', 'text consent source', 'sms opt in source'],
   email_opt_in: ['email opt in', 'email consent', 'accepts email', 'marketing email', 'email marketing', 'accepts marketing'],
+  email_consent_at: ['email consent date', 'email opt in date', 'email consent at'],
+  email_consent_source: ['email consent source', 'email source', 'email opt in source'],
 };
-const CUST_LABELS = { name: 'Full name', first_name: 'First name', last_name: 'Last name', phone: 'Phone', email: 'Email', sms_opt_in: 'SMS opt-in', email_opt_in: 'Email opt-in' };
+const CUST_LABELS = { name: 'Full name', first_name: 'First name', last_name: 'Last name', phone: 'Phone', email: 'Email',
+  sms_opt_in: 'SMS opt-in', sms_consent_at: 'SMS consent date', sms_consent_source: 'SMS consent source',
+  email_opt_in: 'Email opt-in', email_consent_at: 'Email consent date', email_consent_source: 'Email consent source' };
 let custCsv = null, custMapState = {};
+['Sms', 'Email'].forEach((k) => $(`#def${k}`).addEventListener('change', () => { $(`#def${k}Box`).style.display = $(`#def${k}`).checked ? '' : 'none'; }));
 $('#custFile').onchange = async () => {
   custCsv = parseCsv(await readFile($('#custFile')));
   if (custCsv.length < 2) { setMsg($('#custImportMsg'), 'That file looks empty.', 'err'); return; }
@@ -389,9 +501,14 @@ $('#custFile').onchange = async () => {
 };
 $('#custImportBtn').onclick = async () => {
   const m = custMapState, get = (r, f) => (m[f] >= 0 ? r[m[f]] : undefined);
-  const rows = custCsv.slice(1).map((r) => ({ name: get(r, 'name'), first_name: get(r, 'first_name'), last_name: get(r, 'last_name'),
-    phone: get(r, 'phone'), email: get(r, 'email'), sms_opt_in: get(r, 'sms_opt_in'), email_opt_in: get(r, 'email_opt_in') }));
-  const defaults = { sms_opt_in: $('#defSms').checked, email_opt_in: $('#defEmail').checked };
+  const rows = custCsv.slice(1).map((r) => Object.fromEntries(Object.keys(CUST_ALIASES).map((f) => [f, get(r, f)])));
+  const defaults = {
+    sms_opt_in: $('#defSms').checked, sms_consent_source: $('#defSms').checked ? $('#defSmsSource').value.trim() : '', sms_consent_at: $('#defSmsAt').value,
+    email_opt_in: $('#defEmail').checked, email_consent_source: $('#defEmail').checked ? $('#defEmailSource').value.trim() : '', email_consent_at: $('#defEmailAt').value,
+  };
+  if ((defaults.sms_opt_in && !defaults.sms_consent_source) || (defaults.email_opt_in && !defaults.email_consent_source)) {
+    setMsg($('#custImportMsg'), 'Describe how these customers agreed - it is saved as your proof of consent.', 'err'); return;
+  }
   $('#custImportBtn').disabled = true;
   const tot = { created: 0, updated: 0, skipped: 0 };
   try {
@@ -430,7 +547,9 @@ $('#orderImportBtn').onclick = async () => {
     setMsg($('#orderImportMsg'), 'Pick at least the Date, Item, and Phone or Email columns.', 'err'); return;
   }
   const groups = new Map();
+  let noCustomer = 0;
   for (const r of orderCsv.slice(1)) {
+    if (!get(r, 'phone') && !get(r, 'email')) { noCustomer++; continue; }
     const when = [get(r, 'datetime'), get(r, 'time')].filter(Boolean).join(' ');
     const key = get(r, 'external_id') || `${when}|${get(r, 'phone')}|${get(r, 'email')}`;
     if (!groups.has(key)) groups.set(key, { external_id: get(r, 'external_id') || null, ordered_at: when, phone: get(r, 'phone'),
@@ -447,7 +566,9 @@ $('#orderImportBtn').onclick = async () => {
       for (const k in tot) tot[k] += r[k];
       if (r.weather_error) weatherErr = r.weather_error;
     }
-    setMsg($('#orderImportMsg'), `Done: ${tot.imported} orders imported, ${tot.duplicates} already existed, ${tot.skipped} skipped (missing date, item or customer).` +
+    const pct = Math.round((orderCsv.length - 1 - noCustomer) / Math.max(1, orderCsv.length - 1) * 100);
+    setMsg($('#orderImportMsg'), `Done: ${tot.imported} orders imported, ${tot.duplicates} already existed, ${tot.skipped} skipped. ` +
+      `${pct}% of rows had a customer phone/email${pct < 30 ? ' - that is low; habits will only cover those customers' : ''}.` +
       (weatherErr ? ` Weather lookup failed (${weatherErr}) - retry from Settings.` : ''), weatherErr ? 'err' : 'good');
   } catch (e) { setMsg($('#orderImportMsg'), e.message, 'err'); }
   $('#orderImportBtn').disabled = false;
@@ -476,22 +597,29 @@ function bBody() {
   return { name: $('#bName').value, channel: $('#bChannel').value, sms_template: $('#bSms').value, email_subject: $('#bSubject').value,
     email_template: $('#bEmail').value, filter: { visited_within_days: $('#bVisited').value, not_visited_days: $('#bNotVisited').value, item: $('#bItem').value } };
 }
-let audTimer;
+let audTimer, audience = null;
 async function refreshAudience() {
   const b = bBody();
   $('#bSmsBox').style.display = b.channel === 'email' ? 'none' : '';
   $('#bEmailBox').style.display = b.channel === 'sms' ? 'none' : '';
-  try { const r = await api('/api/audience', { method: 'POST', body: b }); $('#bAudience').textContent = `${r.count.toLocaleString()} customers will receive this`; }
-  catch (e) { $('#bAudience').textContent = e.message; }
+  try {
+    audience = await api('/api/audience', { method: 'POST', body: b });
+    $('#bAudience').textContent = `${(audience.count - audience.capped).toLocaleString()} customers will receive this` +
+      (audience.capped ? ` (${audience.capped} skipped - already messaged recently)` : '') +
+      (audience.in_send_window ? '' : ` · outside sending hours, will start at ${audience.window_start}`);
+  } catch (e) { $('#bAudience').textContent = e.message; }
 }
 ['#bChannel', '#bVisited', '#bNotVisited', '#bItem'].forEach((s) => $(s).addEventListener('input', () => { clearTimeout(audTimer); audTimer = setTimeout(refreshAudience, 250); }));
 loaders.broadcast = () => { refreshAudience(); $('#bSmsCount').textContent = smsCount($('#bSms').value); };
 $('#bSend').onclick = async () => {
-  const b = bBody();
-  if (!confirm(`${$('#bAudience').textContent}. Send now?`)) return;
+  await refreshAudience();
+  if (!confirm(`${$('#bAudience').textContent}.\n\nSend now?`)) return;
   $('#bSend').disabled = true;
-  try { const r = await api('/api/broadcast', { method: 'POST', body: b }); setMsg($('#bMsg'), `Sending to ${r.recipients} customers. Track progress in History.`, 'good'); }
-  catch (e) { setMsg($('#bMsg'), e.message, 'err'); }
+  try {
+    const r = await api('/api/broadcast', { method: 'POST', body: bBody() });
+    setMsg($('#bMsg'), `${r.queued} messages queued${r.in_send_window ? '' : ` - they'll go out at ${r.window_start}`}.` +
+      (Object.keys(r.skipped).length ? ` Skipped: ${reasonText(r.skipped)}.` : '') + ' Track progress in History.', 'good');
+  } catch (e) { setMsg($('#bMsg'), e.message, 'err'); }
   $('#bSend').disabled = false;
 };
 
@@ -499,8 +627,8 @@ $('#bSend').onclick = async () => {
 loaders.rules = async () => {
   const [rules, s] = await Promise.all([api('/api/rules'), api('/api/settings')]);
   $('#autoStatus').innerHTML = s.automations_enabled === '1'
-    ? `Automatic sending is <b>on</b> - reminders go out daily at ${esc(s.send_time)}.`
-    : `Automatic sending is <b>off</b>. Turn it on in Settings when you're ready.`;
+    ? `Automatic reminders are <b>on</b> - queued daily at ${esc(s.send_time)}, and any not sent by ${esc(s.send_window_end)} are dropped (never sent the next day).`
+    : `Automatic reminders are <b>off</b>. Turn them on in Settings when you're ready.`;
   $('#simCond').innerHTML = CONDS.map((c) => `<option value="${c}">${ICON[c]} ${c}</option>`).join('');
   $('#ruleList').innerHTML = rules.map((r) => `<div class="rule" data-id="${r.id}">
     <div class="rule-head">
@@ -510,7 +638,9 @@ loaders.rules = async () => {
       <select data-k="channel" style="width:auto">${[['sms', 'Text'], ['email', 'Email'], ['both', 'Text + email']].map(([v, l]) => `<option value="${v}" ${v === r.channel ? 'selected' : ''}>${l}</option>`).join('')}</select>
     </div>
     <div class="row">
-      <div><label>Only if they ordered it at least … times in that weather</label><input type="number" min="1" data-k="min_matches" value="${r.min_matches}"></div>
+      <div><label>Ordered it in this weather at least … times</label><input type="number" min="1" data-k="min_matches" value="${r.min_matches}"></div>
+      <div><label>Minimum lift</label><input type="number" min="0" step="0.1" data-k="min_lift" value="${r.min_lift}"></div>
+      <div><label>Only orders from the last … days</label><input type="number" min="30" data-k="max_age_days" value="${r.max_age_days}"></div>
     </div>
     <label>Text message ({first_name}, {item}, {restaurant})</label><textarea data-k="sms_template">${esc(r.sms_template)}</textarea>
     <label>Email subject</label><input data-k="email_subject" value="${esc(r.email_subject)}">
@@ -524,11 +654,11 @@ $('#ruleList').addEventListener('click', async (e) => {
   const val = (k) => { const el = box.querySelector(`[data-k="${k}"]`); return el.type === 'checkbox' ? el.checked : el.value; };
   try {
     if (act === 'save') {
-      await api('/api/rules/' + id, { method: 'PUT', body: Object.fromEntries(['enabled', 'name', 'condition', 'channel', 'min_matches', 'sms_template', 'email_subject', 'email_template'].map((k) => [k, val(k)])) });
+      await api('/api/rules/' + id, { method: 'PUT', body: Object.fromEntries(['enabled', 'name', 'condition', 'channel', 'min_matches', 'min_lift', 'max_age_days', 'sms_template', 'email_subject', 'email_template'].map((k) => [k, val(k)])) });
       out.textContent = 'Saved.';
     } else if (act === 'preview') {
       const p = await api(`/api/rules/${id}/preview`);
-      out.innerHTML = `${p.count} customers match` + (p.sample.length ? ': ' + p.sample.slice(0, 8).map((m) => `${esc(m.first_name || '?')} (${esc(m.item)} ×${m.times})`).join(', ') + (p.count > 8 ? '…' : '') : '') + '. (Save first if you changed anything.)';
+      out.innerHTML = `${p.count} customers match` + (p.sample.length ? ': ' + p.sample.slice(0, 8).map((m) => `${esc(m.first_name || '?')} (${esc(m.item)} ×${m.times}, lift ${m.lift})`).join(', ') + (p.count > 8 ? '…' : '') : '') + '. (Save first if you changed anything.)';
     } else if (act === 'delete' && confirm('Delete this reminder?')) {
       await api('/api/rules/' + id, { method: 'DELETE' }); loaders.rules();
     }
@@ -536,27 +666,43 @@ $('#ruleList').addEventListener('click', async (e) => {
 });
 $('#addRule').onclick = async () => { await api('/api/rules', { method: 'POST' }); loaders.rules(); };
 $('#simRun').onclick = async () => {
-  if (!confirm('Run the enabled reminders now as if today were ' + $('#simCond').value + '? If Twilio/SendGrid are connected, real messages will be sent.')) return;
+  if (!confirm('Queue the enabled reminders now as if today were ' + $('#simCond').value + '? If Twilio/SendGrid are connected, real messages will be sent.')) return;
   try {
     const r = await api('/api/automations/run', { method: 'POST', body: { condition: $('#simCond').value } });
-    setMsg($('#simMsg'), r.campaigns.length ? r.campaigns.map((c) => `${c.rule}: ${c.recipients} customers`).join(' · ') + ' - see History.' : 'No enabled reminder matched anyone for that weather.', 'good');
+    setMsg($('#simMsg'), r.campaigns.length ? r.campaigns.map((c) => `${c.rule}: ${c.queued} queued` + (Object.keys(c.skipped).length ? ` (skipped: ${reasonText(c.skipped)})` : '')).join(' · ') +
+      (r.in_send_window ? ' - see History.' : ' - outside sending hours, so they will wait (and expire if hours don\'t open today).') : 'No enabled reminder matched anyone for that weather.', 'good');
   } catch (e) { setMsg($('#simMsg'), e.message, 'err'); }
 };
 
 // ---------- History ----------
+const pill = (s) => `<span class="pill ${['sent', 'delivered'].includes(s) ? 'ok' : ['failed', 'undelivered', 'unknown'].includes(s) ? 'bad' : 'warn'}">${s === 'dry_run' ? 'dry run' : s}</span>`;
 loaders.history = async () => {
-  const [camps, msgs] = await Promise.all([api('/api/campaigns'), api('/api/messages')]);
-  $('#campTable').innerHTML = '<tr><th>When</th><th>Campaign</th><th>Type</th><th>Via</th><th>Sent</th><th>Failed</th><th>Skipped</th><th>Status</th></tr>' +
-    camps.map((c) => `<tr><td>${esc(c.created_at)}</td><td>${esc(c.name)}</td><td>${c.kind}</td><td>${c.channel}</td><td>${c.sent}/${c.total}</td><td>${c.failed}</td><td>${c.skipped}</td><td>${c.status}</td></tr>`).join('') +
-    (camps.length ? '' : '<tr><td colspan="8" class="note">Nothing sent yet.</td></tr>');
-  const pill = (s) => `<span class="pill ${s === 'sent' ? 'ok' : s === 'failed' ? 'bad' : 'warn'}">${s === 'dry_run' ? 'dry run' : s}</span>`;
+  const [camps, msgs] = await Promise.all([api('/api/campaigns'), api('/api/messages?status=' + encodeURIComponent($('#msgFilter').value))]);
+  const n = (c, ...ks) => ks.reduce((a, k) => a + (c.counts[k] || 0), 0);
+  $('#campTable').innerHTML = '<tr><th>When</th><th>Campaign</th><th>Via</th><th>Waiting</th><th>Sent</th><th>Delivered</th><th>Failed</th><th>Skipped</th><th></th></tr>' +
+    camps.map((c) => `<tr><td>${esc(c.created_at)}</td><td>${esc(c.name)}<br><span class="note">${c.kind}</span></td><td>${c.channel}</td>
+      <td>${n(c, 'queued', 'sending')}</td><td>${n(c, 'sent', 'delivered', 'dry_run')}</td><td>${n(c, 'delivered')}</td><td>${n(c, 'failed', 'undelivered', 'unknown')}</td>
+      <td title="${esc(reasonText(c.skip_reasons))}">${n(c, 'skipped', 'expired')}${Object.keys(c.skip_reasons).length ? `<br><span class="note">${esc(reasonText(c.skip_reasons))}</span>` : ''}</td>
+      <td>${n(c, 'queued') ? `<button class="btn danger" data-cancel="${c.id}">Stop</button>` : ''}</td></tr>`).join('') +
+    (camps.length ? '' : '<tr><td colspan="9" class="note">Nothing sent yet.</td></tr>');
   $('#msgTable').innerHTML = '<tr><th>When</th><th>To</th><th>Via</th><th>Message</th><th>Status</th></tr>' +
     msgs.map((m) => `<tr><td>${esc(m.created_at)}</td><td>${esc(m.first_name)} ${esc(m.last_name)}<br><span class="note">${esc(m.to_addr)}</span></td><td>${m.channel}</td>
-      <td>${esc(m.body).slice(0, 220)}${m.error ? `<br><span class="msg err">${esc(m.error)}</span>` : ''}</td><td>${pill(m.status)}</td></tr>`).join('');
+      <td>${m.subject ? `<b>${esc(m.subject)}</b><br>` : ''}${esc(m.body).slice(0, 220)}${m.error ? `<br><span class="msg err">${esc(m.error)}${m.error_code && ERR[m.error_code] ? ` - ${ERR[m.error_code]}` : ''}</span>` : ''}</td>
+      <td>${pill(m.status)}${m.skip_reason ? `<br><span class="note">${REASONS[m.skip_reason] || esc(m.skip_reason)}</span>` : ''}</td></tr>`).join('') +
+    (msgs.length ? '' : '<tr><td colspan="5" class="note">None.</td></tr>');
 };
+$('#msgFilter').onchange = () => loaders.history();
+$('#campTable').addEventListener('click', async (e) => {
+  const id = e.target.dataset.cancel; if (!id) return;
+  if (!confirm('Stop sending the rest of this campaign?')) return;
+  const r = await api(`/api/campaigns/${id}/cancel`, { method: 'POST' });
+  alert(`${r.cancelled} messages cancelled.`); loaders.history();
+});
 
 // ---------- Settings ----------
-const SETTING_KEYS = ['restaurant_name', 'business_address', 'latitude', 'longitude', 'temperature_unit', 'hot_threshold', 'cold_threshold', 'send_time', 'cooldown_days', 'automations_enabled'];
+const SETTING_KEYS = ['restaurant_name', 'business_address', 'latitude', 'longitude', 'temperature_unit', 'hot_threshold', 'cold_threshold',
+  'business_open_hour', 'business_close_hour', 'send_window_start', 'send_window_end', 'max_per_day', 'max_per_week',
+  'send_time', 'cooldown_days', 'half_life_days', 'ignored_items', 'automations_enabled'];
 loaders.settings = async () => {
   const s = await api('/api/settings');
   for (const k of SETTING_KEYS) { const el = $('#s_' + k); if (el.type === 'checkbox') el.checked = s[k] === '1'; else el.value = s[k]; }
@@ -564,17 +710,17 @@ loaders.settings = async () => {
 $('#saveSettings').onclick = async () => {
   const body = {};
   for (const k of SETTING_KEYS) { const el = $('#s_' + k); body[k] = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value; }
-  if (body.send_time >= '20:00') { setMsg($('#settingsMsg'), 'Pick a send time before 8 PM.', 'err'); return; }
-  try { await api('/api/settings', { method: 'PUT', body }); setMsg($('#settingsMsg'), 'Saved. If you changed the location, click "Look up missing weather".', 'good'); loaders.overview(); }
+  try { await api('/api/settings', { method: 'PUT', body }); setMsg($('#settingsMsg'), 'Saved. If you changed the location, click "Look up missing weather".', 'good'); refreshHeader(); }
   catch (e) { setMsg($('#settingsMsg'), e.message, 'err'); }
 };
 $('#backfill').onclick = async () => {
   setMsg($('#settingsMsg'), 'Looking up weather…');
-  try { const r = await api('/api/weather/backfill', { method: 'POST' }); setMsg($('#settingsMsg'), `Added weather for ${r.added} days.`, 'good'); }
+  try { const r = await api('/api/weather/backfill', { method: 'POST' }); setMsg($('#settingsMsg'), `Weather tagged on ${r.orders_tagged} orders.`, 'good'); }
   catch (e) { setMsg($('#settingsMsg'), e.message, 'err'); }
 };
 
 loaders.overview();
+setInterval(() => { refreshHeader().catch(() => {}); }, 60_000);
 </script>
 </body>
 </html>
