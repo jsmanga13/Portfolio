@@ -152,6 +152,13 @@
     <div class="msg" id="orderImportMsg"></div>
   </div>
   <div class="card">
+    <h2>Automatic imports</h2>
+    <p class="sub">Set this up once and you never import by hand again. The column choices from your last import above are remembered and used for these files.</p>
+    <div id="autoInfo" class="note"></div>
+    <h3 style="font-size:14px;margin:16px 0 6px">Recent automatic imports</h3>
+    <div class="table-wrap"><table id="importLog"></table></div>
+  </div>
+  <div class="card">
     <h2>Live orders (webhook)</h2>
     <p class="sub">To record new orders automatically, have your POS (or Zapier) send each order to this address:</p>
     <pre id="webhookInfo" style="white-space:pre-wrap;font-size:13px;background:var(--chip);padding:12px;border-radius:8px"></pre>
@@ -291,6 +298,8 @@
     <h2>Records</h2>
     <p class="sub">Every opt-in and opt-out with date and source. Download it if a customer or carrier ever questions consent. The database is also backed up daily (last 14 days kept in <code>data/backups</code>).</p>
     <a class="btn" href="/api/consent-log.csv">Download consent log (CSV)</a>
+    <a class="btn" href="/api/weekly-summary" target="_blank">Preview weekly summary email</a>
+    <p class="note">The weekly summary is emailed every Monday to OWNER_EMAIL (set in .env), along with alerts if orders stop arriving or reminders fail.</p>
   </div>
 </section>
 </main>
@@ -349,6 +358,8 @@ loaders.overview = async () => {
   if (s.warnings.carrier_filtered_7d) alerts.push(['bad', `${s.warnings.carrier_filtered_7d} texts were blocked by carriers as spam this week. Check your wording and links, and your 10DLC registration.`]);
   if (s.warnings.unknown) alerts.push(['', `${s.warnings.unknown} messages were being sent when the server stopped - they may or may not have gone out, and were not resent.`]);
   if (s.warnings.spam_reports_30d) alerts.push(['bad', `${s.warnings.spam_reports_30d} people marked your email as spam in the last 30 days.`]);
+  if (s.last_import && !s.last_import.ok) alerts.push(['bad', `Last automatic import failed (${esc(s.last_import.filename || 'upload')}): ${esc(s.last_import.summary)}`]);
+  if (s.last_order_date && s.last_order_date < new Date(Date.now() - 3 * 864e5).toLocaleDateString('en-CA')) alerts.push(['bad', `No new orders since ${esc(s.last_order_date)} - reminders and results need fresh order data. Check the automatic import.`]);
   if (s.last_auto && !s.last_auto.ok) alerts.push(['bad', `Today's weather reminders failed: ${esc(s.last_auto.error)}`]);
   $('#alerts').innerHTML = alerts.map(([k, t]) => `<div class="warnbox ${k}">${t}</div>`).join('');
   const stat = (n, label) => `<div class="stat"><b>${Number(n).toLocaleString()}</b><span>${label}</span></div>`;
@@ -549,6 +560,7 @@ $('#custImportBtn').onclick = async () => {
       for (const k in tot) tot[k] += r[k];
       setMsg($('#custImportMsg'), `Importing… ${Math.min(i + 1000, rows.length)} / ${rows.length}`);
     }
+    api('/api/import/mapping', { method: 'POST', body: { kind: 'customers', mapping: Object.fromEntries(Object.entries(m).filter(([, i]) => i >= 0).map(([f, i]) => [f, custCsv[0][i]])) } }).catch(() => {});
     setMsg($('#custImportMsg'), `Done: ${tot.created} new, ${tot.updated} updated, ${tot.skipped} skipped (no valid phone or email).`, 'good');
   } catch (e) { setMsg($('#custImportMsg'), e.message, 'err'); }
   $('#custImportBtn').disabled = false;
@@ -604,6 +616,7 @@ $('#orderImportBtn').onclick = async () => {
       for (const k in tot) tot[k] += r[k];
       if (r.weather_error) weatherErr = r.weather_error;
     }
+    api('/api/import/mapping', { method: 'POST', body: { kind: 'orders', mapping: Object.fromEntries(Object.entries(m).filter(([, i]) => i >= 0).map(([f, i]) => [f, orderCsv[0][i]])) } }).catch(() => {});
     const pct = Math.round((orderCsv.length - 1 - noCustomer) / Math.max(1, orderCsv.length - 1) * 100);
     setMsg($('#orderImportMsg'), `Done: ${tot.imported} orders imported, ${tot.duplicates} already existed, ${tot.skipped} skipped. ` +
       `${pct}% of rows had a customer phone/email${pct < 30 ? ' - that is low; habits will only cover those customers' : ''}.` +
@@ -611,7 +624,17 @@ $('#orderImportBtn').onclick = async () => {
   } catch (e) { setMsg($('#orderImportMsg'), e.message, 'err'); }
   $('#orderImportBtn').disabled = false;
 };
-loaders.import = () => {
+loaders.import = async () => {
+  api('/api/imports').then((d) => {
+    $('#autoInfo').innerHTML = `<p><b>Option 1 - upload address</b> (for Zapier/Make "new email with attachment → webhook", or your POS if it can push reports):<br>
+      <code>POST ${esc(d.upload_url)}?token=&lt;IMPORT_TOKEN from .env&gt;</code><br>Body: the CSV file as-is. Orders vs. customers is detected from the columns.
+      ${d.upload_configured ? '' : '<br><span class="msg err">IMPORT_TOKEN is not set in .env, so the upload address is off.</span>'}</p>
+      <p><b>Option 2 - drop folder</b>: save CSV files into <code>data/inbox/</code> on the server (for example with a synced folder). Each file is imported within a minute and moved to <code>processed/</code> or <code>failed/</code>.</p>`;
+    $('#importLog').innerHTML = '<tr><th>When (UTC)</th><th>From</th><th>File</th><th>Type</th><th>Result</th></tr>' +
+      (d.imports.length ? d.imports.map((i) => `<tr><td>${esc(i.created_at)}</td><td>${i.source}</td><td>${esc(i.filename || '-')}</td><td>${esc(i.kind || '-')}</td>
+        <td>${i.ok ? '<span class="pill ok">ok</span>' : '<span class="pill bad">failed</span>'} ${esc(i.summary)}</td></tr>`).join('')
+        : '<tr><td colspan="5" class="note">None yet.</td></tr>');
+  }).catch(() => {});
   $('#webhookInfo').textContent = `POST ${location.origin}/api/webhooks/order
 Header: X-Webhook-Secret: <your WEBHOOK_SECRET from .env>
 Body (JSON):

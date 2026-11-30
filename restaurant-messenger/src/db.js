@@ -138,6 +138,17 @@ CREATE TABLE IF NOT EXISTS inbound_messages (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Automatic imports (folder drop / upload URL) and their outcome.
+CREATE TABLE IF NOT EXISTS imports (
+  id INTEGER PRIMARY KEY,
+  source TEXT NOT NULL,
+  filename TEXT,
+  kind TEXT,
+  ok INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -177,6 +188,11 @@ export const DEFAULT_SETTINGS = {
   last_auto_run: '',
   last_auto_status: '',
   last_backup: '',
+  last_maintenance: '',
+  last_weekly_summary: '',
+  stale_alert_for: '',
+  orders_mapping: '',
+  customers_mapping: '',
 };
 
 const DEFAULT_RULES = [

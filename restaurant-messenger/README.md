@@ -33,26 +33,53 @@ The **Results** tab shows whether messages bring in extra visits, not just visit
 - **Needs order data**: a campaign is only counted once orders through the end of its window are imported (CSV or webhook). Import an **Amount** column for revenue and a **Promo / discount code** column for code tracking.
 - **Offer codes**: put `{code}` in a message and set the code on the reminder or blast. Set up the same code as a discount in Valor POS and make sure cashiers enter it, so it appears in your sales export.
 
-## Run it
+## Install (one step)
 
-Requires Node.js 22.5 or newer.
+You need a small always-on Linux server, such as a $5–6/month VPS from DigitalOcean, Hetzner, Linode or AWS Lightsail running Ubuntu. Ideally also a domain name like `messages.yourcafe.com`, with its DNS "A record" pointing to the server's IP address.
+
+On the server:
 
 ```bash
-cd restaurant-messenger
-npm install
-cp .env.example .env        # then edit: set ADMIN_PASSWORD and TZ at minimum
-npm start
+git clone <this repository> && cd Portfolio/restaurant-messenger
+sudo ./setup.sh
 ```
 
-Open http://localhost:3000 and log in as `admin` with your `ADMIN_PASSWORD`.
+The script:
+1. Installs Docker if it's missing.
+2. Asks for your restaurant name, address, city (it looks up the coordinates and time zone), opening hours, sending hours, your email, and your Twilio/SendGrid keys. You can skip the keys and add them later.
+3. Creates `.env` with a strong dashboard password and import secrets.
+4. Builds and starts the app. With a domain, it also starts **automatic HTTPS** (Caddy, free certificate, renews itself).
+5. Prints your login and the exact addresses to paste into Twilio, SendGrid and your order export.
 
-Then:
-1. **Settings**: enter the restaurant name, mailing address, latitude/longitude (right-click the restaurant in Google Maps to copy them), opening hours, and your sending hours (check your state's rules).
-2. **Import**: upload your customer CSV, then your order history CSV. You can try it with the files in `sample-data/` first.
-3. **Weather reminders**: edit the messages, click **Who would get this?**, and use **Test run** to check the results in History.
-4. When it looks right, add your Twilio/SendGrid keys to `.env`, restart, and turn on **Send weather reminders automatically** in Settings.
+The app restarts on its own after a crash or reboot. **To update:** `git pull && sudo ./setup.sh` (your `.env` and data are kept). **Logs:** `docker compose logs -f app`.
 
-Run the tests with `npm test`.
+Run without a domain first if you want to try it out. It runs at `http://<server>:3000` in dry-run mode.
+
+<details><summary>Running without Docker (development)</summary>
+
+Requires Node.js 22.5+. `npm install`, `cp .env.example .env` (set ADMIN_PASSWORD and TZ), `npm start`, open http://localhost:3000. `npm test` runs the tests.
+</details>
+
+## Hands-off operation
+
+Once set up, nothing needs to be done by hand:
+
+| What | How it happens |
+|---|---|
+| New orders arrive | Your POS's daily sales report is sent to the **upload address** (`/api/upload?token=…`) or saved into `data/inbox/`. Each file is imported within a minute, and orders vs. customer lists are told apart by their columns. |
+| Weather looked up | For each imported order, plus a nightly catch-up for anything missed. |
+| Reminders | Queued every morning at your send time when the forecast matches. Sent inside your sending hours, with frequency limits applied. |
+| Opt-outs, bounces, delivery reports | Processed automatically from Twilio/SendGrid. |
+| Results | Recalculated whenever you open the Results tab, as order data arrives. |
+| Backups | Daily, last 14 kept in `data/backups/`. |
+| You hear about problems | Email to `OWNER_EMAIL` if orders stop arriving for 3 days, if the daily reminders fail, plus a **weekly summary every Monday** covering what was sent, opt-outs, what needs attention, and whether reminders are working. |
+
+**Getting the daily report from Valor POS to the app.** Valor POS publishes no API or webhook documentation, so ask Valor support which of these your account can do:
+1. **Scheduled emailed reports** (most common): have the daily item-level sales report emailed to a dedicated address. Then set up a Zapier or Make zap: "New email with attachment" → "Webhooks: POST", sending the attachment to your upload address. This is about 10 minutes of setup, and both have free tiers that cover one email a day.
+2. **Scheduled export to a cloud folder** (Dropbox/Google Drive/FTP): sync that folder into `data/inbox/` on the server, or use a zap to post new files to the upload address.
+3. **API or webhooks**: if Valor has them for your account, point them at `/api/webhooks/order` (format below) or post exports to the upload address.
+
+Import one file from the dashboard first. The automatic importer reuses the column choices you make there.
 
 ## Getting data out of Valor POS
 

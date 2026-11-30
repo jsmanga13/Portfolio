@@ -1,0 +1,33 @@
+# Started by ./setup.sh. Settings come from .env.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_PATH: /app/data/messenger.db
+      PORT: "3000"
+    volumes:
+      - ./data:/app/data            # database, backups, inbox/ for automatic imports
+    ports:
+      - "${APP_BIND:-127.0.0.1:3000}:3000"
+
+  # HTTPS with a free, auto-renewing certificate. Enabled when a DOMAIN is set (COMPOSE_PROFILES=https).
+  caddy:
+    image: caddy:2
+    profiles: ["https"]
+    restart: unless-stopped
+    depends_on: [app]
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

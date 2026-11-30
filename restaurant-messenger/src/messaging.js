@@ -10,7 +10,8 @@ export function providerConfig(env = process.env) {
     sendgridKey: env.SENDGRID_API_KEY || '',
     sendgridWebhookKey: env.SENDGRID_WEBHOOK_PUBLIC_KEY || '',
     emailFrom: env.EMAIL_FROM || '',
-    alertEmail: env.ALERT_EMAIL || '',
+    alertEmail: env.OWNER_EMAIL || env.ALERT_EMAIL || '',
+    importToken: env.IMPORT_TOKEN || '',
     webhookSecret: env.WEBHOOK_SECRET || '',
     publicUrl: (env.PUBLIC_URL || 'http://localhost:3000').replace(/\/$/, ''),
   };

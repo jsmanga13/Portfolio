@@ -10,6 +10,8 @@ import { providerConfig, smsLive, emailLive } from './messaging.js';
 import { enqueueCampaign, capReason, campaignStats, inSendWindow, recoverInterrupted, startWorker, handleTwilioStatus, handleSendgridEvents } from './queue.js';
 import { handleInbound } from './inbound.js';
 import { results } from './results.js';
+import { importCsvText, startInboxWatcher } from './autoimport.js';
+import { applyInitialSettings, weeklySummary } from './ops.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -69,6 +71,11 @@ export function createApp(db, { env = process.env, fetchImpl = fetch } = {}) {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   const cfg = () => providerConfig(env);
+
+  const wrapAsync = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  });
 
   app.get('/health', (req, res) => res.json({ ok: true }));
 
@@ -153,6 +160,29 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     res.json(result);
   });
 
+  // Automatic imports: POST a CSV (raw body, or JSON { csv } / { file_url }) with the import token.
+  // kind = orders | customers | auto (default: detected from the headers).
+  app.post('/api/upload', express.text({ type: () => true, limit: '50mb' }), wrapAsync(async (req, res) => {
+    const token = cfg().importToken;
+    if (!token || !safeEqual(token, req.get('X-Import-Token') ?? req.query.token ?? '')) return res.status(401).json({ error: 'Invalid import token' });
+    let text = typeof req.body === 'string' ? req.body : '';
+    let filename = req.query.filename ? String(req.query.filename).slice(0, 200) : null;
+    if (/^\s*\{/.test(text)) {
+      let j;
+      try { j = JSON.parse(text); } catch { return res.status(400).json({ error: 'Bad JSON' }); }
+      filename = filename ?? j.filename ?? null;
+      if (j.csv) text = String(j.csv);
+      else if (j.file_url && /^https:\/\//.test(j.file_url)) {
+        const f = await fetchImpl(j.file_url);
+        if (!f.ok) return res.status(400).json({ error: `Could not download file_url (${f.status})` });
+        text = await f.text();
+      } else return res.status(400).json({ error: 'Send CSV text, or JSON with "csv" or an https "file_url"' });
+    }
+    const kind = ['orders', 'customers'].includes(req.query.kind) ? req.query.kind : 'auto';
+    const r = await importCsvText(db, text, { source: 'upload', filename, kind, fetchImpl });
+    res.status(r.ok ? 200 : 422).json(r);
+  }));
+
   // ---------- Dashboard login (everything below), with brute-force protection ----------
   const failures = new Map(); // ip -> [timestamps]
   app.use((req, res, next) => {
@@ -172,10 +202,7 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
   app.use(express.static(join(__dirname, '..', 'public')));
   app.use('/api', express.json({ limit: '20mb' }));
 
-  const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => {
-    console.error(e);
-    res.status(500).json({ error: e.message });
-  });
+  const wrap = wrapAsync;
 
   app.get('/api/stats', (req, res) => {
     const one = (sql, ...a) => db.prepare(sql).get(...a);
@@ -199,6 +226,8 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
         spam_reports_30d: one("SELECT COUNT(*) n FROM consent_log WHERE source = 'Marked our email as spam' AND created_at >= datetime('now','-30 days')").n,
       },
       last_auto: lastAuto,
+      last_import: db.prepare('SELECT filename, ok, summary, created_at FROM imports ORDER BY id DESC LIMIT 1').get() ?? null,
+      last_order_date: one('SELECT MAX(date) n FROM orders').n,
       sms_live: smsLive(cfg()),
       email_live: emailLive(cfg()),
       settings,
@@ -291,6 +320,24 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     delete result.dates;
     res.json(result);
   }));
+
+  // Remember the column choices from a dashboard import, so automatic imports read files the same way.
+  app.post('/api/import/mapping', (req, res) => {
+    const kind = req.body?.kind;
+    if (!['orders', 'customers'].includes(kind)) return res.status(400).json({ error: 'kind must be orders or customers' });
+    setSetting(db, `${kind}_mapping`, JSON.stringify(req.body?.mapping ?? {}));
+    res.json({ ok: true });
+  });
+
+  app.get('/api/imports', (req, res) => {
+    res.json({
+      imports: db.prepare('SELECT * FROM imports ORDER BY id DESC LIMIT 50').all(),
+      upload_url: `${cfg().publicUrl}/api/upload`,
+      upload_configured: Boolean(cfg().importToken),
+    });
+  });
+
+  app.get('/api/weekly-summary', (req, res) => res.type('text/plain').send(weeklySummary(db, cfg())));
 
   app.post('/api/weather/backfill', wrap(async (req, res) => {
     const dates = db.prepare('SELECT DISTINCT date FROM orders').all().map((r) => r.date);
@@ -422,7 +469,7 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     const before = getSettings(db);
     const next = { ...before };
     for (const key of Object.keys(DEFAULT_SETTINGS)) {
-      if (['last_auto_run', 'last_auto_status', 'last_backup'].includes(key)) continue;
+      if (['last_auto_run', 'last_auto_status', 'last_backup', 'last_maintenance', 'last_weekly_summary', 'stale_alert_for'].includes(key)) continue;
       if (req.body?.[key] !== undefined) next[key] = String(req.body[key]);
     }
     const time = /^\d{2}:\d{2}$/;
@@ -461,6 +508,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     process.exit(1);
   }
   const db = openDb();
+  if (applyInitialSettings(db)) console.log('Applied first-run settings from .env');
   const recovered = recoverInterrupted(db);
   if (recovered) console.warn(`${recovered} message(s) were mid-send when the server stopped; marked "unknown" (not resent).`);
   const app = createApp(db);
@@ -475,4 +523,5 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   });
   startWorker(db);
   startScheduler(db);
+  startInboxWatcher(db);
 }

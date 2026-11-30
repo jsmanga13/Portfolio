@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { getTodayForecast, localDate } from './weather.js';
 import { getSettings, setSetting } from './db.js';
 import { providerConfig, sendAlert } from './messaging.js';
+import { runOps } from './ops.js';
 import { enqueueCampaign, COUNTS_AS_CONTACT, localToSql, hhmm } from './queue.js';
 
 /** Build a matcher for add-ons / non-items ("Oat milk", "Extra shot", "Bag") from the settings list. */
@@ -157,6 +158,7 @@ export function startScheduler(db, { cfg = providerConfig(), fetchImpl = fetch }
     try {
       if (s.last_backup !== today && backupDb(db, today)) setSetting(db, 'last_backup', today);
     } catch (e) { console.error('Backup failed:', e.message); }
+    try { await runOps(db, { cfg, fetchImpl, now }); } catch (e) { console.error('Upkeep failed:', e.message); }
 
     if (s.automations_enabled !== '1') return;
     const t = hhmm(now);

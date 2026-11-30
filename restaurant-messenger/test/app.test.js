@@ -396,3 +396,97 @@ test('results wait for order data, and {code} needs an offer code', async () => 
   const r = results(db);
   assert.equal(r.campaigns[0].verdict, 'waiting_for_orders'); // no orders imported through the window yet
 });
+
+// ---------- Hands-off operation ----------
+import { mkdtempSync, writeFileSync, readdirSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parseCsv } from '../src/csv.js';
+import { importCsvText, scanInbox } from '../src/autoimport.js';
+import { runOps, applyInitialSettings, weeklySummary } from '../src/ops.js';
+
+const ORDERS_CSV = `Ticket #;Date;Time;Customer Phone;Menu Item;Net Sales;Discount Name
+T1;${localDate()};08:10;(555) 123-4567;Cappuccino;4.75;RAIN1
+T1;${localDate()};08:10;(555) 123-4567;Croissant;3.50;
+T2;${localDate()};09:00;;Latte;5.00;
+`;
+
+test('automatic CSV import: detects orders vs customers, semicolons, saved column names', async () => {
+  const db = openDb(':memory:');
+  assert.equal(parseCsv('a;b\n1;2')[1][1], '2');
+  const r = await importCsvText(db, ORDERS_CSV, { filename: 'sales.csv', fetchImpl: fakeFetch() });
+  assert.equal(r.ok, true);
+  assert.equal(r.kind, 'orders');
+  assert.equal(r.imported, 1);
+  assert.equal(r.linked_pct, 67);
+  const o = db.prepare('SELECT amount, promo_code FROM orders').get();
+  assert.equal(o.amount, 8.25);
+  assert.equal(o.promo_code, 'RAIN1');
+
+  // Unusual header names fail until the dashboard teaches them (saved mapping).
+  const odd = `Txn,When,Cell,Thing\nX1,${localDate()} 10:00,5559876543,Mocha\n`;
+  assert.equal((await importCsvText(db, odd, { fetchImpl: fakeFetch() })).ok, false);
+  setSetting(db, 'orders_mapping', JSON.stringify({ external_id: 'Txn', datetime: 'When', phone: 'Cell', item: 'Thing' }));
+  assert.equal((await importCsvText(db, odd, { fetchImpl: fakeFetch() })).imported, 1);
+
+  // Customers: consent only from the file's own column, source recorded.
+  const c = await importCsvText(db, 'Name,Mobile,SMS Opt In\nZoe Q,5550101010,Yes\nYan,5550202020,\n', { filename: 'members.csv' });
+  assert.equal(c.kind, 'customers');
+  const zoe = db.prepare("SELECT * FROM customers WHERE first_name='Zoe'").get();
+  assert.equal(zoe.sms_opt_in, 1);
+  assert.equal(zoe.sms_consent_source, 'Auto-import: members.csv');
+  assert.equal(db.prepare("SELECT sms_opt_in FROM customers WHERE first_name='Yan'").get().sms_opt_in, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM imports').get().n, 4);
+});
+
+test('drop folder: files are imported and moved', async () => {
+  const db = openDb(':memory:');
+  const dir = mkdtempSync(join(tmpdir(), 'inbox-'));
+  writeFileSync(join(dir, 'sales.csv'), ORDERS_CSV);
+  writeFileSync(join(dir, 'junk.csv'), 'foo,bar\n1,2\n');
+  const old = new Date(Date.now() - 60_000);
+  for (const f of ['sales.csv', 'junk.csv']) utimesSync(join(dir, f), old, old);
+  const out = await scanInbox(db, dir, { fetchImpl: fakeFetch() });
+  assert.equal(out.length, 2);
+  assert.equal(readdirSync(join(dir, 'processed')).length, 1);
+  assert.equal(readdirSync(join(dir, 'failed')).length, 1);
+  assert.equal(readdirSync(dir).filter((f) => f.endsWith('.csv')).length, 0);
+});
+
+test('upload URL requires the import token', async () => {
+  const db = openDb(':memory:');
+  const app = createApp(db, { env: { ADMIN_PASSWORD: 'pw', IMPORT_TOKEN: 'tok123' }, fetchImpl: fakeFetch() });
+  const server = app.listen(0);
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    assert.equal((await fetch(base + '/api/upload?token=nope', { method: 'POST', body: ORDERS_CSV })).status, 401);
+    const ok = await fetch(base + '/api/upload?token=tok123&filename=daily.csv', { method: 'POST', body: ORDERS_CSV, headers: { 'Content-Type': 'text/csv' } });
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).imported, 1);
+    const js = await fetch(base + '/api/upload', { method: 'POST', headers: { 'X-Import-Token': 'tok123', 'Content-Type': 'application/json' }, body: JSON.stringify({ csv: 'x,y\n1,2' }) });
+    assert.equal(js.status, 422);
+  } finally { server.close(); }
+});
+
+test('upkeep: stale-data alert once, weekly summary on Monday, first-run settings once', async () => {
+  const db = openDb(':memory:');
+  const calls = [];
+  const cfg = { sendgridKey: 'k', emailFrom: 'a@b.co', alertEmail: 'owner@b.co', publicUrl: 'https://x.test' };
+  importOrders(db, [{ external_id: 'o1', ordered_at: daysAgo(6) + ' 09:00', phone: '5551112222', items: ['Latte'] }]);
+  const monday = new Date(); monday.setDate(monday.getDate() + ((8 - monday.getDay()) % 7)); monday.setHours(10, 0, 0, 0);
+  const done = await runOps(db, { cfg, fetchImpl: fakeFetch(calls), now: monday });
+  assert.ok(done.includes('stale_alert'));
+  assert.ok(done.includes('weekly_summary'));
+  const emails = calls.filter((c) => c.url.includes('sendgrid')).map((c) => JSON.parse(c.opts.body));
+  assert.equal(emails.length, 2);
+  assert.match(emails[1].subject, /Weekly summary/);
+  assert.match(emails[1].content[0].value, /NEEDS ATTENTION/);
+  assert.deepEqual(await runOps(db, { cfg, fetchImpl: fakeFetch(calls), now: monday }), [], 'nothing repeats the same day');
+  assert.match(weeklySummary(db, cfg), /Orders imported/);
+
+  assert.equal(applyInitialSettings(db, { RESTAURANT_NAME: 'Bean There', LATITUDE: '41.88' }), true);
+  assert.equal(getSettings(db).restaurant_name, 'Bean There');
+  setSetting(db, 'restaurant_name', 'Changed later');
+  assert.equal(applyInitialSettings(db, { RESTAURANT_NAME: 'Bean There' }), false);
+  assert.equal(getSettings(db).restaurant_name, 'Changed later');
+});
