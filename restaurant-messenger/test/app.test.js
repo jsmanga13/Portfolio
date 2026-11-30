@@ -9,6 +9,8 @@ import { render, withSmsFooter } from '../src/messaging.js';
 import { enqueueCampaign, processQueue, recoverInterrupted, handleTwilioStatus, handleSendgridEvents, inSendWindow } from '../src/queue.js';
 import { classifyInbound } from '../src/inbound.js';
 import { createApp, twilioSignature } from '../src/server.js';
+import { results, twoProportionP, smsSegments } from '../src/results.js';
+import { parseAmount } from '../src/customers.js';
 
 const S = { hot_threshold: 85, cold_threshold: 45, business_open_hour: 7, business_close_hour: 19 };
 const daysAgo = (n) => { const d = new Date(); d.setDate(d.getDate() - n); return localDate(d); };
@@ -60,6 +62,7 @@ const NOON = () => { const d = new Date(); d.setHours(12, 0, 0, 0); return d; };
 async function seeded() {
   const db = openDb(':memory:');
   setSetting(db, 'sms_interval_ms', '0');
+  setSetting(db, 'holdout_pct', '0'); // these tests check sending; holdout has its own tests
   importCustomers(db, [
     { name: 'Ana Ruiz', phone: '(555) 123-4567', email: 'ana@example.com', sms_opt_in: 'yes', sms_consent_source: 'Paper form', email_opt_in: 'yes', email_consent_source: 'Paper form' },
     { first_name: 'Ben', phone: '555-222-3333' },
@@ -327,4 +330,69 @@ test('test runs do not use up frequency limits until really sent', async () => {
   await runAutomations(db, { force: true, test: true, forecast: { condition: 'rainy' } });
   const r = enqueueCampaign(db, { name: 'b', kind: 'broadcast', channel: 'sms', recipients: [{ customer_id: 1 }], content: { sms_template: 'Hi' } });
   assert.equal(r.queued, 1);
+});
+
+test('stats helpers', () => {
+  assert.ok(twoProportionP(40, 100, 10, 100) < 0.001);
+  assert.ok(twoProportionP(11, 100, 10, 100) > 0.5);
+  assert.equal(smsSegments('a'.repeat(160)), 1);
+  assert.equal(smsSegments('a'.repeat(161)), 2);
+  assert.equal(smsSegments('Hi 😀'), 1);
+  assert.equal(parseAmount('$1,234.50'), 1234.5);
+  assert.equal(parseAmount('12,50'), 12.5);
+  assert.equal(parseAmount(''), null);
+});
+
+test('holdout + results: messaged customers compared with held-back ones', async () => {
+  const db = openDb(':memory:');
+  setSetting(db, 'sms_interval_ms', '0');
+  const rows = Array.from({ length: 200 }, (_, i) => ({ first_name: 'C' + i, phone: `555${String(1000000 + i)}`, sms_opt_in: 'yes', sms_consent_source: 'form' }));
+  importCustomers(db, rows);
+  const ids = db.prepare('SELECT id FROM customers ORDER BY id').all().map((r) => ({ customer_id: r.id, item: 'Cappuccino' }));
+  // Deterministic split: every 2nd customer held back (50%).
+  let k = 0;
+  const res = enqueueCampaign(db, { name: 'Rainy', kind: 'automation', channel: 'sms', recipients: ids,
+    content: { sms_template: 'Rain! Show code {code}' }, holdout_pct: 50, offer_code: 'rain1', random: () => (k++ % 2 === 0 ? 0 : 99) });
+  assert.equal(res.holdout, 100);
+  assert.equal(res.queued, 100);
+  await processQueue(db, { cfg: { publicUrl: 'http://x' }, now: NOON }); // dry run
+  assert.match(db.prepare("SELECT body FROM messages WHERE status = 'dry_run'").get().body, /RAIN1/);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM messages WHERE status = 'holdout'").get().n, 100);
+
+  // Today: 40% of messaged customers visit (half with the code), 10% of held-back ones.
+  const groups = db.prepare('SELECT customer_id, status FROM messages').all();
+  const msgd = groups.filter((g) => g.status !== 'holdout').map((g) => g.customer_id);
+  const held = groups.filter((g) => g.status === 'holdout').map((g) => g.customer_id);
+  const phone = (id) => db.prepare('SELECT phone FROM customers WHERE id = ?').get(id).phone;
+  const today = localDate();
+  const orders = [
+    ...msgd.slice(0, 40).map((id, i) => ({ external_id: 'm' + i, ordered_at: `${today} 10:00`, phone: phone(id), items: ['Cappuccino'], amount: '$6.00', promo_code: i < 20 ? 'RAIN1' : '' })),
+    ...held.slice(0, 10).map((id, i) => ({ external_id: 'h' + i, ordered_at: `${today} 10:00`, phone: phone(id), items: ['Latte'], amount: '5.00' })),
+  ];
+  importOrders(db, orders);
+
+  const r = results(db);
+  const c = r.campaigns[0];
+  assert.equal(c.complete, true);
+  assert.equal(c.messaged.customers, 100);
+  assert.equal(c.held_back.customers, 100);
+  assert.equal(c.messaged.visit_rate, 0.4);
+  assert.equal(c.held_back.visit_rate, 0.1);
+  assert.equal(c.lift_points, 30);
+  assert.equal(c.extra_visits, 30);
+  assert.equal(c.messaged.redeemed, 20);
+  assert.equal(c.messaged.bought_item, 40);
+  assert.equal(c.extra_revenue, 190); // (2.40 - 0.50) * 100
+  assert.equal(c.cost, 1.2);          // 100 single-segment texts at $0.012
+  assert.equal(c.verdict, 'working');
+  assert.equal(r.reminders.messaged.customers, 100); // pooled
+});
+
+test('results wait for order data, and {code} needs an offer code', async () => {
+  const db = openDb(':memory:');
+  importCustomers(db, [{ first_name: 'A', phone: '5551112222', sms_opt_in: 'yes', sms_consent_source: 'form' }]);
+  assert.throws(() => enqueueCampaign(db, { name: 'x', kind: 'broadcast', channel: 'sms', recipients: [{ customer_id: 1 }], content: { sms_template: 'Use {code}' } }), /offer code/);
+  enqueueCampaign(db, { name: 'x', kind: 'broadcast', channel: 'sms', recipients: [{ customer_id: 1 }], content: { sms_template: 'Hi' }, holdout_pct: 10 });
+  const r = results(db);
+  assert.equal(r.campaigns[0].verdict, 'waiting_for_orders'); // no orders imported through the window yet
 });

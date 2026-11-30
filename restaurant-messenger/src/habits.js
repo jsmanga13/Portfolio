@@ -79,7 +79,7 @@ export function findHabitMatches(db, rule, settings = getSettings(db)) {
   const cooldown = Number(settings.cooldown_days || 0);
   const getC = db.prepare('SELECT * FROM customers WHERE id = ?');
   const recentReminder = db.prepare(`SELECT 1 FROM messages WHERE customer_id = ? AND rule_id IS NOT NULL
-    AND ${COUNTS_AS_CONTACT} AND created_at >= datetime('now', ?) LIMIT 1`);
+    AND (${COUNTS_AS_CONTACT} OR status = 'holdout') AND created_at >= datetime('now', ?) LIMIT 1`);
   const out = [];
   for (const m of matches) {
     const c = getC.get(m.customer_id);
@@ -122,10 +122,12 @@ export async function runAutomations(db, { force = false, forecast = null, fetch
       recipients: matches.map((m) => ({ customer_id: m.customer_id, item: m.item })),
       content: rule,
       settings,
+      holdout_pct: Number(settings.holdout_pct || 0),
+      offer_code: rule.offer_code || null,
       expires_at: localToSql(today, settings.send_window_end || '20:00'),
     });
     if (res.duplicate) continue;
-    campaigns.push({ rule: rule.name, campaign_id: res.campaign_id, queued: res.queued, skipped: res.skipped });
+    campaigns.push({ rule: rule.name, campaign_id: res.campaign_id, queued: res.queued, holdout: res.holdout, skipped: res.skipped });
   }
   const result = { weather, campaigns };
   if (!test) setSetting(db, 'last_auto_status', JSON.stringify({ at: new Date().toISOString(), ok: true, ...result }));

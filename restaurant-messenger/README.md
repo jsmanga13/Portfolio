@@ -22,6 +22,17 @@ a customer who ordered a cappuccino on a rainy day gets a text on the next rainy
 
 Weather comes from [Open-Meteo](https://open-meteo.com) (free, no key needed).
 
+## Measuring results
+
+The **Results** tab shows whether messages bring in extra visits, not just visits that would have happened anyway.
+
+- **Held-back group**: each weather reminder randomly holds back 10% of the customers who qualified (Settings → Measuring results). They get nothing. Blasts do the same unless you untick the box. Customers who were held back still count toward the reminder cooldown, so both groups are treated the same afterwards.
+- **What's compared**: the share of each group that visited within the window (same day for reminders, 7 days for blasts), what they spent, whether they bought the suggested item, and offer-code use.
+- **Extra visits / revenue** = the difference between the two groups × number of people messaged. **Revenue per $1** compares that against message cost (set your real per-text cost in Settings).
+- **Result** uses a standard significance test. It says "Working" only when the difference is very unlikely to be chance (p < 0.05). Individual reminder days are small, so judge by the **By reminder** totals. With 10% held back, expect to need a few weeks of reminders before results are clear.
+- **Needs order data**: a campaign is only counted once orders through the end of its window are imported (CSV or webhook). Import an **Amount** column for revenue and a **Promo / discount code** column for code tracking.
+- **Offer codes**: put `{code}` in a message and set the code on the reminder or blast. Set up the same code as a discount in Valor POS and make sure cashiers enter it, so it appears in your sales export.
+
 ## Run it
 
 Requires Node.js 22.5 or newer.

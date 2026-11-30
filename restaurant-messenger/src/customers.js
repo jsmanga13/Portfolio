@@ -119,15 +119,25 @@ export function importCustomers(db, rows, defaults = {}) {
   return { created, updated, skipped };
 }
 
+/** "$12.50", "12,50", "1,234.00" -> number, or null. */
+export function parseAmount(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  let s = String(v).replace(/[^0-9.,-]/g, '');
+  if (/,\d{2}$/.test(s) && !s.includes('.')) s = s.replace(',', '.');
+  const n = Number(s.replace(/,/g, ''));
+  return Number.isFinite(n) && s !== '' ? n : null;
+}
+
 /**
- * Orders: [{ external_id?, ordered_at, phone?, email?, first_name?, name?, items: [..] }]
+ * Orders: [{ external_id?, ordered_at, amount?, promo_code?, phone?, email?, first_name?, name?, items: [..] }]
  * Customers are matched/created by phone or email (no opt-in is granted here).
  * Returns { imported, duplicates, skipped, dates }.
  */
 export function importOrders(db, orders) {
   let imported = 0, duplicates = 0, skipped = 0;
   const dates = new Set();
-  const insOrder = db.prepare('INSERT INTO orders (customer_id, external_id, ordered_at, date, hour) VALUES (?, ?, ?, ?, ?)');
+  const insOrder = db.prepare('INSERT INTO orders (customer_id, external_id, ordered_at, date, hour, amount, promo_code) VALUES (?, ?, ?, ?, ?, ?, ?)');
   const insItem = db.prepare('INSERT INTO order_items (order_id, item) VALUES (?, ?)');
   const findExt = db.prepare('SELECT 1 FROM orders WHERE external_id = ?');
 
@@ -140,7 +150,9 @@ export function importOrders(db, orders) {
       if (ext && findExt.get(ext)) { duplicates++; continue; }
       const cust = upsertCustomer(db, { phone: o.phone, email: o.email, first_name: o.first_name, last_name: o.last_name, name: o.name });
       if (!cust) { skipped++; continue; }
-      const info = insOrder.run(cust.id, ext, String(o.ordered_at), t.date, t.hour);
+      const amount = parseAmount(o.amount);
+      const code = String(o.promo_code ?? '').trim().toUpperCase() || null;
+      const info = insOrder.run(cust.id, ext, String(o.ordered_at), t.date, t.hour, amount, code);
       for (const item of items) insItem.run(Number(info.lastInsertRowid), item);
       dates.add(t.date);
       imported++;

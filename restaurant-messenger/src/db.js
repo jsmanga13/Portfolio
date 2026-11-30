@@ -166,6 +166,14 @@ export const DEFAULT_SETTINGS = {
   half_life_days: '180',
   ignored_items: 'extra shot, oat milk, almond milk, soy milk, whole milk, skim milk, syrup, add, extra, gift card, tip, bag, water, cup, sleeve',
   sms_interval_ms: '250',
+  // Measurement: share of eligible customers held back (sent nothing) to compare against.
+  holdout_pct: '10',
+  // A visit counts toward a campaign if it happens within this many days (1 = same day).
+  reminder_window_days: '1',
+  blast_window_days: '7',
+  // Your cost per text segment and per email, for return-on-cost (check your Twilio/SendGrid invoices).
+  sms_cost: '0.012',
+  email_cost: '0.001',
   last_auto_run: '',
   last_auto_status: '',
   last_backup: '',
@@ -216,6 +224,8 @@ export function openDb(path = process.env.DATABASE_PATH || './data/messenger.db'
   db.exec(SCHEMA);
   db.path = path;
 
+  migrate(db);
+
   const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) insertSetting.run(k, v);
 
@@ -228,6 +238,25 @@ export function openDb(path = process.env.DATABASE_PATH || './data/messenger.db'
     }
   }
   return db;
+}
+
+// Columns added after the first version. Safe to run on every start.
+const ADDED_COLUMNS = [
+  ['orders', 'amount', 'REAL'],
+  ['orders', 'promo_code', 'TEXT'],
+  ['messages', 'item', 'TEXT'],
+  ['campaigns', 'local_date', 'TEXT'],
+  ['campaigns', 'offer_code', 'TEXT'],
+  ['campaigns', 'holdout_pct', 'INTEGER NOT NULL DEFAULT 0'],
+  ['campaigns', 'window_days', 'INTEGER'],
+  ['rules', 'offer_code', "TEXT NOT NULL DEFAULT ''"],
+];
+function migrate(db) {
+  for (const [table, col, type] of ADDED_COLUMNS) {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+    if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_orders_customer_date ON orders(customer_id, date)');
 }
 
 export function getSettings(db) {

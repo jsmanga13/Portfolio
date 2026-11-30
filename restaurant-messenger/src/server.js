@@ -9,6 +9,7 @@ import { findHabitMatches, customerHabits, runAutomations, startScheduler } from
 import { providerConfig, smsLive, emailLive } from './messaging.js';
 import { enqueueCampaign, capReason, campaignStats, inSendWindow, recoverInterrupted, startWorker, handleTwilioStatus, handleSendgridEvents } from './queue.js';
 import { handleInbound } from './inbound.js';
+import { results } from './results.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -143,6 +144,8 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
       last_name: o.last_name ?? o.customer?.last_name,
       name: o.name ?? o.customer?.name,
       items: (o.items ?? []).map((i) => (typeof i === 'string' ? i : i.name)),
+      amount: o.amount ?? o.total,
+      promo_code: o.promo_code ?? o.discount_code ?? o.coupon,
     }));
     const result = importOrders(db, orders);
     try { await ensureWeather(db, getSettings(db), result.dates, fetchImpl); } catch (e) { result.weather_error = e.message; }
@@ -319,12 +322,21 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     const ids = db.prepare(`SELECT c.id FROM customers c WHERE ${sql}`).all(...args);
     if (ids.length === 0) return res.status(400).json({ error: 'No customers match this audience' });
     const settings = getSettings(db);
-    const r = enqueueCampaign(db, {
-      name: b.name || `Blast ${localDate()}`, kind: 'broadcast', channel: b.channel,
-      recipients: ids.map((x) => ({ customer_id: x.id })), content: b, settings,
-    });
+    let r;
+    try {
+      r = enqueueCampaign(db, {
+        name: b.name || `Blast ${localDate()}`, kind: 'broadcast', channel: b.channel,
+        recipients: ids.map((x) => ({ customer_id: x.id })), content: b, settings,
+        holdout_pct: b.holdout ? Number(settings.holdout_pct || 0) : 0, offer_code: b.offer_code,
+      });
+    } catch (e) {
+      return res.status(400).json({ error: e.message });
+    }
     res.json({ ...r, in_send_window: inSendWindow(settings), window_start: settings.send_window_start });
   });
+
+  // ----- Results (messaged vs. held-back customers) -----
+  app.get('/api/results', (req, res) => res.json(results(db, { days: Number(req.query.days) || 90 })));
 
   app.get('/api/campaigns', (req, res) => res.json(campaignStats(db)));
 
@@ -366,11 +378,15 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     const r = req.body ?? {};
     if (!CONDITIONS.includes(r.condition)) return res.status(400).json({ error: 'Unknown weather condition' });
     if (!['sms', 'email', 'both'].includes(r.channel)) return res.status(400).json({ error: 'Unknown channel' });
+    const code = String(r.offer_code ?? '').trim().toUpperCase();
+    if (!code && /\{code\}/.test([r.sms_template, r.email_subject, r.email_template].join(' '))) {
+      return res.status(400).json({ error: 'The message uses {code} - enter an offer code' });
+    }
     db.prepare(`UPDATE rules SET name=?, condition=?, channel=?, sms_template=?, email_subject=?, email_template=?,
-      min_matches=?, min_lift=?, max_age_days=?, enabled=? WHERE id=?`)
+      min_matches=?, min_lift=?, max_age_days=?, offer_code=?, enabled=? WHERE id=?`)
       .run(r.name, r.condition, r.channel, r.sms_template ?? '', r.email_subject ?? '', r.email_template ?? '',
         Math.max(1, Number(r.min_matches) || 1), Math.max(0, Number(r.min_lift) || 0), Math.max(30, Number(r.max_age_days) || 365),
-        r.enabled ? 1 : 0, req.params.id);
+        code, r.enabled ? 1 : 0, req.params.id);
     res.json({ ok: true });
   });
 
@@ -418,6 +434,11 @@ button{font-size:16px;padding:10px 20px;border-radius:8px;border:0;background:#2
     }
     if (next.send_time < next.send_window_start || next.send_time >= next.send_window_end) {
       return res.status(400).json({ error: 'The daily reminder time must be inside the sending hours' });
+    }
+    const hp = Number(next.holdout_pct);
+    if (!(hp >= 0 && hp <= 50)) return res.status(400).json({ error: 'Hold back between 0% and 50%' });
+    if (!(Number(next.reminder_window_days) >= 1 && Number(next.blast_window_days) >= 1)) {
+      return res.status(400).json({ error: 'Measurement windows must be at least 1 day' });
     }
     const open = Number(next.business_open_hour), close = Number(next.business_close_hour);
     if (!(open >= 0 && close <= 24 && open < close)) return res.status(400).json({ error: 'Check the business hours' });

@@ -1,7 +1,9 @@
 // The send queue. Every message is written to the database first (status 'queued'), then a single
 // worker sends them one by one. This survives restarts, never sends outside the allowed hours,
 // applies frequency limits, and records delivery results reported back by Twilio / SendGrid.
+import { randomInt } from 'node:crypto';
 import { getSettings, sqlTime, transaction } from './db.js';
+import { localDate } from './weather.js';
 import { optOut } from './customers.js';
 import { render, withSmsFooter, buildEmail, sendSms, sendEmail, providerConfig } from './messaging.js';
 
@@ -59,34 +61,48 @@ export function capReason(db, settings, customerId, ch) {
 /**
  * Write a campaign and all its messages to the queue (skipped ones too, with the reason).
  * recipients: [{ customer_id, item? }]; content: { sms_template, email_subject, email_template }.
- * Returns { campaign_id, queued, skipped: { reason: count } } or { duplicate: true }.
+ * holdout_pct: share of ELIGIBLE customers randomly held back (status 'holdout', nothing sent) as a control group.
+ * offer_code: fills {code} in templates; redemptions are matched against orders' promo codes.
+ * Returns { campaign_id, queued, holdout, skipped: { reason: count } } or { duplicate: true }.
  */
-export function enqueueCampaign(db, { name, kind, channel, rule_id = null, dedupe_key = null, recipients, content, settings = getSettings(db), expires_at = null }) {
+export function enqueueCampaign(db, { name, kind, channel, rule_id = null, dedupe_key = null, recipients, content, settings = getSettings(db),
+  expires_at = null, holdout_pct = 0, offer_code = null, random = (n) => randomInt(n) }) {
   const channels = channel === 'both' ? ['sms', 'email'] : [channel];
+  const code = String(offer_code ?? '').trim().toUpperCase() || null;
+  const usesCode = /\{code\}/.test([content.sms_template, content.email_subject, content.email_template].join(' '));
+  if (usesCode && !code) throw new Error('The message uses {code} but no offer code is set');
+  const pct = Math.min(50, Math.max(0, Math.round(Number(holdout_pct) || 0)));
+  const windowDays = Number(kind === 'broadcast' ? settings.blast_window_days : settings.reminder_window_days) || 1;
   return transaction(db, () => {
     if (dedupe_key && db.prepare('SELECT 1 FROM campaigns WHERE dedupe_key = ?').get(dedupe_key)) return { duplicate: true };
-    const info = db.prepare('INSERT INTO campaigns (name, kind, channel, rule_id, dedupe_key) VALUES (?, ?, ?, ?, ?)')
-      .run(name, kind, channel, rule_id, dedupe_key);
+    const info = db.prepare(`INSERT INTO campaigns (name, kind, channel, rule_id, dedupe_key, local_date, offer_code, holdout_pct, window_days)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(name, kind, channel, rule_id, dedupe_key, localDate(), code, pct, windowDays);
     const campaignId = Number(info.lastInsertRowid);
     const getC = db.prepare('SELECT * FROM customers WHERE id = ?');
-    const ins = db.prepare(`INSERT OR IGNORE INTO messages (campaign_id, customer_id, rule_id, channel, to_addr, subject, body, status, skip_reason, expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    let queued = 0;
+    const ins = db.prepare(`INSERT OR IGNORE INTO messages (campaign_id, customer_id, rule_id, channel, to_addr, subject, body, item, status, skip_reason, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    let queued = 0, holdout = 0;
     const skipped = {};
     for (const r of recipients) {
       const c = getC.get(r.customer_id);
-      for (const ch of channels) {
-        const reason = ineligibleReason(c, ch) ?? capReason(db, settings, c.id, ch);
-        const vars = { first_name: c?.first_name, last_name: c?.last_name, item: r.item ?? '', restaurant: settings.restaurant_name };
+      const reasons = channels.map((ch) => ineligibleReason(c, ch) ?? capReason(db, settings, c.id, ch));
+      // Randomize per customer (not per channel), and only among customers we could actually message,
+      // so the held-back group is comparable to the messaged group.
+      const held = reasons.some((x) => !x) && pct > 0 && random(100) < pct;
+      if (held) holdout++;
+      channels.forEach((ch, i) => {
+        const vars = { first_name: c?.first_name, last_name: c?.last_name, item: r.item ?? '', restaurant: settings.restaurant_name, code: code ?? '' };
         const addr = (ch === 'sms' ? c?.phone : c?.email) ?? '';
         const subject = ch === 'email' ? render(content.email_subject, vars) : null;
         const body = ch === 'sms' ? withSmsFooter(render(content.sms_template, vars)) : render(content.email_template, vars);
-        ins.run(campaignId, c?.id ?? null, rule_id, ch, addr, subject, body, reason ? 'skipped' : 'queued', reason, expires_at);
+        const reason = reasons[i];
+        const status = reason ? 'skipped' : held ? 'holdout' : 'queued';
+        ins.run(campaignId, c?.id ?? null, rule_id, ch, addr, subject, body, r.item ?? null, status, reason, expires_at);
         if (reason) skipped[reason] = (skipped[reason] ?? 0) + 1;
-        else queued++;
-      }
+        else if (!held) queued++;
+      });
     }
-    return { campaign_id: campaignId, queued, skipped };
+    return { campaign_id: campaignId, queued, holdout, skipped };
   });
 }
 

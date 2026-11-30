@@ -80,6 +80,7 @@
   <button data-tab="broadcast">Send a blast</button>
   <button data-tab="rules">Weather reminders</button>
   <button data-tab="history">History</button>
+  <button data-tab="results">Results</button>
   <button data-tab="settings">Settings</button>
 </nav>
 <main>
@@ -178,6 +179,10 @@
 
 </textarea>
     </div>
+    <div class="row">
+      <div><label>Offer code (optional, fills {code})</label><input id="bCode" placeholder="e.g. HOLIDAY5"></div>
+    </div>
+    <label class="check"><input type="checkbox" id="bHoldout" checked> Hold back a few customers to measure results (see Results)</label>
     <div class="actions">
       <button class="btn primary" id="bSend">Send</button>
       <span class="note" id="bAudience"></span>
@@ -207,8 +212,25 @@
 <section id="history">
   <div class="card"><h2>Campaigns</h2><div class="table-wrap"><table id="campTable"></table></div></div>
   <div class="card"><h2>Recent messages</h2>
-    <select id="msgFilter" style="width:auto"><option value="">All</option><option>queued</option><option>sent</option><option>delivered</option><option>undelivered</option><option>failed</option><option>skipped</option><option>expired</option><option>unknown</option><option value="dry_run">dry run</option></select>
+    <select id="msgFilter" style="width:auto"><option value="">All</option><option>queued</option><option>sent</option><option>delivered</option><option>undelivered</option><option>failed</option><option>skipped</option><option>expired</option><option>holdout</option><option>unknown</option><option value="dry_run">dry run</option></select>
     <div class="table-wrap"><table id="msgTable"></table></div></div>
+</section>
+
+<!-- RESULTS -->
+<section id="results">
+  <div class="card">
+    <h2>Are the messages working?</h2>
+    <p class="sub">Every reminder (and blast, if you leave the box checked) randomly holds back a few eligible customers who get nothing. Comparing the two groups shows what the messages actually caused - not visits that would have happened anyway. Results need your orders imported (with amounts, for revenue) through the end of each campaign's measuring window.</p>
+    <div class="actions" style="margin-top:0">
+      <label style="margin:0">Period</label>
+      <select id="rDays" style="width:auto"><option value="30">Last 30 days</option><option value="90" selected>Last 90 days</option><option value="365">Last year</option></select>
+      <span class="note" id="rData"></span>
+    </div>
+  </div>
+  <div class="grid" id="rSummary" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))"></div>
+  <div class="card" style="margin-top:16px"><h2>By reminder</h2><div class="table-wrap"><table id="rRules"></table></div></div>
+  <div class="card"><h2>By campaign</h2><div class="table-wrap"><table id="rCamps"></table></div>
+    <p class="note">Visit rate = share of customers who ordered at least once in the window. "Messaged" includes everyone we tried to message, even if delivery failed, so the comparison stays fair.</p></div>
 </section>
 
 <!-- SETTINGS -->
@@ -251,6 +273,16 @@
       <div><label>Recent orders count more (half-life, days)</label><input id="s_half_life_days" type="number" min="1"></div>
     </div>
     <label>Not real items - ignore when finding habits (comma-separated)</label><input id="s_ignored_items">
+
+    <h2 style="margin-top:20px">Measuring results</h2>
+    <div class="row">
+      <div><label>Hold back (% of eligible customers)</label><input id="s_holdout_pct" type="number" min="0" max="50"></div>
+      <div><label>Reminder counts visits within … days</label><input id="s_reminder_window_days" type="number" min="1"></div>
+      <div><label>Blast counts visits within … days</label><input id="s_blast_window_days" type="number" min="1"></div>
+      <div><label>Cost per text segment ($)</label><input id="s_sms_cost" type="number" step="0.001" min="0"></div>
+      <div><label>Cost per email ($)</label><input id="s_email_cost" type="number" step="0.0001" min="0"></div>
+    </div>
+    <p class="note">10% is a good default: enough to measure, small enough to cost little. 1 day = same day only.</p>
 
     <div class="actions"><button class="btn primary" id="saveSettings">Save</button><button class="btn" id="backfill">Look up missing weather</button></div>
     <div class="msg" id="settingsMsg"></div>
@@ -530,8 +562,10 @@ const ORDER_ALIASES = {
   email: ['email', 'customer email', 'email address'],
   name: ['name', 'customer', 'customer name'],
   item: ['item', 'item name', 'product', 'product name', 'menu item', 'description', 'items'],
+  amount: ['amount', 'total', 'price', 'net sales', 'gross sales', 'sales', 'subtotal', 'item total', 'line total', 'order total'],
+  promo_code: ['promo code', 'promo', 'discount code', 'coupon', 'coupon code', 'discount', 'discount name', 'offer code'],
 };
-const ORDER_LABELS = { external_id: 'Order ID', datetime: 'Date (or date & time)', time: 'Time (if separate)', phone: 'Customer phone', email: 'Customer email', name: 'Customer name', item: 'Item' };
+const ORDER_LABELS = { external_id: 'Order ID', datetime: 'Date (or date & time)', time: 'Time (if separate)', phone: 'Customer phone', email: 'Customer email', name: 'Customer name', item: 'Item', amount: 'Amount ($, per row - summed per order)', promo_code: 'Promo / discount code' };
 let orderCsv = null, orderMapState = {};
 $('#orderFile').onchange = async () => {
   orderCsv = parseCsv(await readFile($('#orderFile')));
@@ -553,7 +587,11 @@ $('#orderImportBtn').onclick = async () => {
     const when = [get(r, 'datetime'), get(r, 'time')].filter(Boolean).join(' ');
     const key = get(r, 'external_id') || `${when}|${get(r, 'phone')}|${get(r, 'email')}`;
     if (!groups.has(key)) groups.set(key, { external_id: get(r, 'external_id') || null, ordered_at: when, phone: get(r, 'phone'),
-      email: get(r, 'email'), name: get(r, 'name'), items: [] });
+      email: get(r, 'email'), name: get(r, 'name'), items: [], amount: null, promo_code: '' });
+    const g = groups.get(key);
+    const amt = Number(get(r, 'amount').replace(/[^0-9.-]/g, ''));
+    if (get(r, 'amount') && Number.isFinite(amt)) g.amount = (g.amount ?? 0) + amt;
+    if (get(r, 'promo_code')) g.promo_code = get(r, 'promo_code');
     get(r, 'item').split(/[;|]/).map((s) => s.trim()).filter(Boolean).forEach((it) => groups.get(key).items.push(it));
   }
   const orders = [...groups.values()];
@@ -595,7 +633,7 @@ function smsCount(text) {
 $('#bSms').oninput = () => { $('#bSmsCount').textContent = smsCount($('#bSms').value); };
 function bBody() {
   return { name: $('#bName').value, channel: $('#bChannel').value, sms_template: $('#bSms').value, email_subject: $('#bSubject').value,
-    email_template: $('#bEmail').value, filter: { visited_within_days: $('#bVisited').value, not_visited_days: $('#bNotVisited').value, item: $('#bItem').value } };
+    email_template: $('#bEmail').value, offer_code: $('#bCode').value, holdout: $('#bHoldout').checked, filter: { visited_within_days: $('#bVisited').value, not_visited_days: $('#bNotVisited').value, item: $('#bItem').value } };
 }
 let audTimer, audience = null;
 async function refreshAudience() {
@@ -617,7 +655,7 @@ $('#bSend').onclick = async () => {
   $('#bSend').disabled = true;
   try {
     const r = await api('/api/broadcast', { method: 'POST', body: bBody() });
-    setMsg($('#bMsg'), `${r.queued} messages queued${r.in_send_window ? '' : ` - they'll go out at ${r.window_start}`}.` +
+    setMsg($('#bMsg'), `${r.queued} messages queued${r.holdout ? `, ${r.holdout} customers held back for measuring` : ''}${r.in_send_window ? '' : ` - they'll go out at ${r.window_start}`}.` +
       (Object.keys(r.skipped).length ? ` Skipped: ${reasonText(r.skipped)}.` : '') + ' Track progress in History.', 'good');
   } catch (e) { setMsg($('#bMsg'), e.message, 'err'); }
   $('#bSend').disabled = false;
@@ -641,8 +679,9 @@ loaders.rules = async () => {
       <div><label>Ordered it in this weather at least … times</label><input type="number" min="1" data-k="min_matches" value="${r.min_matches}"></div>
       <div><label>Minimum lift</label><input type="number" min="0" step="0.1" data-k="min_lift" value="${r.min_lift}"></div>
       <div><label>Only orders from the last … days</label><input type="number" min="30" data-k="max_age_days" value="${r.max_age_days}"></div>
+      <div><label>Offer code (optional, fills {code})</label><input data-k="offer_code" value="${esc(r.offer_code || '')}" placeholder="e.g. RAIN1"></div>
     </div>
-    <label>Text message ({first_name}, {item}, {restaurant})</label><textarea data-k="sms_template">${esc(r.sms_template)}</textarea>
+    <label>Text message ({first_name}, {item}, {restaurant}, {code})</label><textarea data-k="sms_template">${esc(r.sms_template)}</textarea>
     <label>Email subject</label><input data-k="email_subject" value="${esc(r.email_subject)}">
     <label>Email body</label><textarea data-k="email_template">${esc(r.email_template)}</textarea>
     <div class="actions"><button class="btn primary" data-act="save">Save</button><button class="btn" data-act="preview">Who would get this?</button><button class="btn danger" data-act="delete">Delete</button><span class="note" data-out></span></div>
@@ -654,7 +693,7 @@ $('#ruleList').addEventListener('click', async (e) => {
   const val = (k) => { const el = box.querySelector(`[data-k="${k}"]`); return el.type === 'checkbox' ? el.checked : el.value; };
   try {
     if (act === 'save') {
-      await api('/api/rules/' + id, { method: 'PUT', body: Object.fromEntries(['enabled', 'name', 'condition', 'channel', 'min_matches', 'min_lift', 'max_age_days', 'sms_template', 'email_subject', 'email_template'].map((k) => [k, val(k)])) });
+      await api('/api/rules/' + id, { method: 'PUT', body: Object.fromEntries(['enabled', 'name', 'condition', 'channel', 'min_matches', 'min_lift', 'max_age_days', 'offer_code', 'sms_template', 'email_subject', 'email_template'].map((k) => [k, val(k)])) });
       out.textContent = 'Saved.';
     } else if (act === 'preview') {
       const p = await api(`/api/rules/${id}/preview`);
@@ -669,7 +708,7 @@ $('#simRun').onclick = async () => {
   if (!confirm('Queue the enabled reminders now as if today were ' + $('#simCond').value + '? If Twilio/SendGrid are connected, real messages will be sent.')) return;
   try {
     const r = await api('/api/automations/run', { method: 'POST', body: { condition: $('#simCond').value } });
-    setMsg($('#simMsg'), r.campaigns.length ? r.campaigns.map((c) => `${c.rule}: ${c.queued} queued` + (Object.keys(c.skipped).length ? ` (skipped: ${reasonText(c.skipped)})` : '')).join(' · ') +
+    setMsg($('#simMsg'), r.campaigns.length ? r.campaigns.map((c) => `${c.rule}: ${c.queued} queued` + (c.holdout ? `, ${c.holdout} held back` : '') + (Object.keys(c.skipped).length ? ` (skipped: ${reasonText(c.skipped)})` : '')).join(' · ') +
       (r.in_send_window ? ' - see History.' : ' - outside sending hours, so they will wait (and expire if hours don\'t open today).') : 'No enabled reminder matched anyone for that weather.', 'good');
   } catch (e) { setMsg($('#simMsg'), e.message, 'err'); }
 };
@@ -679,12 +718,12 @@ const pill = (s) => `<span class="pill ${['sent', 'delivered'].includes(s) ? 'ok
 loaders.history = async () => {
   const [camps, msgs] = await Promise.all([api('/api/campaigns'), api('/api/messages?status=' + encodeURIComponent($('#msgFilter').value))]);
   const n = (c, ...ks) => ks.reduce((a, k) => a + (c.counts[k] || 0), 0);
-  $('#campTable').innerHTML = '<tr><th>When</th><th>Campaign</th><th>Via</th><th>Waiting</th><th>Sent</th><th>Delivered</th><th>Failed</th><th>Skipped</th><th></th></tr>' +
+  $('#campTable').innerHTML = '<tr><th>When</th><th>Campaign</th><th>Via</th><th>Waiting</th><th>Sent</th><th>Delivered</th><th>Failed</th><th>Held back</th><th>Skipped</th><th></th></tr>' +
     camps.map((c) => `<tr><td>${esc(c.created_at)}</td><td>${esc(c.name)}<br><span class="note">${c.kind}</span></td><td>${c.channel}</td>
-      <td>${n(c, 'queued', 'sending')}</td><td>${n(c, 'sent', 'delivered', 'dry_run')}</td><td>${n(c, 'delivered')}</td><td>${n(c, 'failed', 'undelivered', 'unknown')}</td>
+      <td>${n(c, 'queued', 'sending')}</td><td>${n(c, 'sent', 'delivered', 'dry_run')}</td><td>${n(c, 'delivered')}</td><td>${n(c, 'failed', 'undelivered', 'unknown')}</td><td>${n(c, 'holdout')}</td>
       <td title="${esc(reasonText(c.skip_reasons))}">${n(c, 'skipped', 'expired')}${Object.keys(c.skip_reasons).length ? `<br><span class="note">${esc(reasonText(c.skip_reasons))}</span>` : ''}</td>
       <td>${n(c, 'queued') ? `<button class="btn danger" data-cancel="${c.id}">Stop</button>` : ''}</td></tr>`).join('') +
-    (camps.length ? '' : '<tr><td colspan="9" class="note">Nothing sent yet.</td></tr>');
+    (camps.length ? '' : '<tr><td colspan="10" class="note">Nothing sent yet.</td></tr>');
   $('#msgTable').innerHTML = '<tr><th>When</th><th>To</th><th>Via</th><th>Message</th><th>Status</th></tr>' +
     msgs.map((m) => `<tr><td>${esc(m.created_at)}</td><td>${esc(m.first_name)} ${esc(m.last_name)}<br><span class="note">${esc(m.to_addr)}</span></td><td>${m.channel}</td>
       <td>${m.subject ? `<b>${esc(m.subject)}</b><br>` : ''}${esc(m.body).slice(0, 220)}${m.error ? `<br><span class="msg err">${esc(m.error)}${m.error_code && ERR[m.error_code] ? ` - ${ERR[m.error_code]}` : ''}</span>` : ''}</td>
@@ -699,10 +738,51 @@ $('#campTable').addEventListener('click', async (e) => {
   alert(`${r.cancelled} messages cancelled.`); loaders.history();
 });
 
+// ---------- Results ----------
+const VERDICT = {
+  working: ['ok', 'Working - clearly more visits'],
+  leaning_positive: ['warn', 'Looks positive, not certain yet'],
+  no_clear_difference: ['', 'No clear difference yet'],
+  leaning_negative: ['warn', 'Looks negative, not certain yet'],
+  hurting: ['bad', 'Fewer visits than held-back group - review'],
+  too_early: ['', 'Too early - need 30+ held-back customers'],
+  no_control: ['', 'Nobody held back - can\'t measure'],
+  no_messaged: ['', 'Nobody messaged'],
+  waiting_for_orders: ['warn', 'Waiting for order data'],
+  none: ['', 'No finished campaigns yet'],
+};
+const pct = (v) => (v == null ? '-' : `${(v * 100).toFixed(1)}%`);
+const money = (v) => (v == null ? '-' : `${v < 0 ? '-' : ''}$${Math.abs(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
+const verdict = (v) => `<span class="pill ${VERDICT[v]?.[0] ?? ''}">${VERDICT[v]?.[1] ?? v}</span>`;
+loaders.results = async () => {
+  const r = await api('/api/results?days=' + $('#rDays').value);
+  $('#rData').textContent = r.last_order_date ? `Orders imported through ${r.last_order_date}.${r.has_amounts ? '' : ' No order amounts yet - import them to see revenue.'}` : 'No orders imported yet.';
+  const box = (title, x) => `<div class="stat"><span>${title}</span>
+    <b>${x.extra_visits != null ? `${x.extra_visits >= 0 ? '+' : ''}${x.extra_visits} visits` : '-'}</b>
+    <span>${pct(x.messaged.visit_rate)} of messaged visited vs ${pct(x.held_back.visit_rate)} held back
+    (${x.messaged.customers} vs ${x.held_back.customers} customers)</span><br>
+    ${r.has_amounts && x.extra_revenue != null ? `<span>Extra revenue ${money(x.extra_revenue)} · cost ${money(x.cost)}${x.revenue_per_dollar != null ? ` · ${money(x.revenue_per_dollar)} per $1` : ''}</span><br>` : `<span>Message cost ${money(x.cost)}</span><br>`}
+    <span style="display:inline-block;margin-top:6px">${verdict(x.verdict)}</span></div>`;
+  $('#rSummary').innerHTML = box('Weather reminders', r.reminders) + box('Blasts', r.blasts);
+  const row = (name, x, extra = '') => `<tr><td>${name}</td>${extra}<td>${x.messaged.customers} / ${x.held_back.customers}</td>
+    <td>${pct(x.messaged.visit_rate)} vs ${pct(x.held_back.visit_rate)}</td>
+    <td>${x.lift_points != null ? `${x.lift_points > 0 ? '+' : ''}${x.lift_points} pts` : '-'}</td>
+    <td>${x.extra_visits ?? '-'}</td><td>${r.has_amounts ? money(x.extra_revenue) : '-'}</td><td>${money(x.cost)}</td>
+    <td>${x.messaged.redeemed || '-'}</td><td>${verdict(x.verdict)}${x.p_value != null ? `<br><span class="note">p = ${x.p_value}</span>` : ''}</td></tr>`;
+  const head = (first, extra = '') => `<tr><th>${first}</th>${extra}<th>Messaged / held back</th><th>Visit rate</th><th>Difference</th><th>Extra visits</th><th>Extra revenue</th><th>Cost</th><th>Code used</th><th>Result</th></tr>`;
+  $('#rRules').innerHTML = head('Reminder', '<th>Days run</th>') + (r.by_rule.length ? r.by_rule.map((b) => row(esc(b.name || 'deleted'), b, `<td>${b.campaigns}</td>`)).join('')
+    : '<tr><td colspan="10" class="note">No reminder results yet.</td></tr>');
+  $('#rCamps').innerHTML = head('Campaign', '<th>Measured</th>') + (r.campaigns.length ? r.campaigns.map((c) =>
+    row(`${esc(c.name)}${c.offer_code ? `<br><span class="note">code ${esc(c.offer_code)}</span>` : ''}`, c, `<td>${esc(c.date)}${c.window_end !== c.date ? ` - ${esc(c.window_end)}` : ''}</td>`)).join('')
+    : '<tr><td colspan="10" class="note">No campaigns in this period.</td></tr>');
+};
+$('#rDays').onchange = () => loaders.results();
+
 // ---------- Settings ----------
 const SETTING_KEYS = ['restaurant_name', 'business_address', 'latitude', 'longitude', 'temperature_unit', 'hot_threshold', 'cold_threshold',
   'business_open_hour', 'business_close_hour', 'send_window_start', 'send_window_end', 'max_per_day', 'max_per_week',
-  'send_time', 'cooldown_days', 'half_life_days', 'ignored_items', 'automations_enabled'];
+  'send_time', 'cooldown_days', 'half_life_days', 'ignored_items', 'automations_enabled',
+  'holdout_pct', 'reminder_window_days', 'blast_window_days', 'sms_cost', 'email_cost'];
 loaders.settings = async () => {
   const s = await api('/api/settings');
   for (const k of SETTING_KEYS) { const el = $('#s_' + k); if (el.type === 'checkbox') el.checked = s[k] === '1'; else el.value = s[k]; }
